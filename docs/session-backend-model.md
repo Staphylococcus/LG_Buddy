@@ -69,6 +69,57 @@ These are the semantic events the runtime should reason about.
   `true` maps to `Lock`; `false` maps to `Unlock` only after a prior locked
   state. Unlock is informational and never requests screen restore.
 
+## Source adapter contracts
+
+The interfaces below define the migration path for [#372](https://github.com/Staphylococcus/LG_Buddy/issues/372).
+The [current runtime](#runtime-contract) still uses the existing desktop
+collector and inhibition workers until the runner integration step.
+
+The runner constructs one `SourceAdapter` per source, takes the selected
+capability handles and hands the source to one worker. `run` consumes the
+source. The runner signals shutdown through the stop flag and joins the
+worker. The adapter owns protocol connections, reconciliation and recovery.
+Facades share handles without starting or stopping the source.
+
+| Source | Push activity | Pull activity | Push inhibition | Pull inhibition |
+| --- | --- | --- | --- | --- |
+| GNOME | Yes | Yes | Yes | — |
+| Wayland | Yes | — | — | — |
+| Gamepad | Yes | — | — | — |
+| PowerDevil | — | — | — | Yes |
+| KWin | — | — | — | Yes |
+
+An absent handle means the source lacks that capability. Each handle reports
+its own availability through a local read. Explicit desktop selection limits
+desktop activity only. For example, Wayland activity can coexist with GNOME
+inhibition even when Mutter cannot supply activity.
+
+### Observation and request delivery
+
+The adapter serializes observations from its protocols and sends one
+`AdapterUpdate` per reconciled change on the runner's channel. It includes a
+`SourceId`, the original monotonic `observed_at` and any activity, inhibition
+and wake changes. The runner applies all fields before asking the engine for
+a decision. An omitted field preserves the previous contribution. Explicit
+`Unavailable` reports loss of the corresponding capability.
+
+- Activity carries `Active`, `LastActiveAt(Instant)` or `Unknown`, plus `Push`
+  or `PushWithPull`. A usable source can have an unknown reading. A mode
+  change alone carries the same activity state with the new mode.
+- Inhibition carries the source's observed `InhibitionStatus`. The inhibition
+  facade owns honoring preferences and permission to blank.
+- Wake events distinguish independent input, provider activation and provider
+  wake requests. A measurement alone does not request restoration.
+- The engine supplies the idle observation interval. Push activity handles
+  accept a one-shot request for independent input at or after `not_before`
+  and cancellation. Continuous streams can keep publishing normally.
+
+Pull handles accept a `PullRequest` without blocking the caller on protocol
+I/O. The adapter checks cancellation and reconciles a fresh measurement through
+the same path as push. It publishes any changes before completing the request
+once on its reply channel. An unchanged measurement or a failed attempt still
+completes. Cancellation discards obsolete results.
+
 ## Runtime Contract
 
 Native sources publish activity observations with an `EventSource` and original

@@ -1,8 +1,5 @@
 use super::*;
-use crate::inhibition::{InhibitionStatus, PushInhibition};
-use crate::session::activity::{
-    ActivityObservation, ActivityState, ObservationMode, PullActivity, PushActivity, WakeEvent,
-};
+use crate::session::activity::{ActivityState, ObservationMode};
 use std::sync::{mpsc, Mutex};
 use std::time::Instant;
 
@@ -199,6 +196,44 @@ fn pull_completes_even_without_a_change_or_a_successful_measurement() {
         assert_eq!(completion.recv().unwrap(), outcome);
         assert_eq!(completion.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
+}
+
+#[test]
+fn fresh_pull_and_push_publish_on_the_same_channel_before_completion() {
+    struct Inhibitor(mpsc::Sender<PullRequest>);
+
+    impl PullInhibition for Inhibitor {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn query(&self, request: PullRequest) {
+            self.0.send(request).unwrap();
+        }
+    }
+
+    let (publish, updates) = mpsc::channel();
+    let (tx, requests) = mpsc::channel();
+    let pull: Arc<dyn PullInhibition> = Arc::new(Inhibitor(tx));
+    let at = Instant::now();
+    let (request, completion) = PullRequest::new(Arc::new(AtomicBool::new(false)));
+    pull.query(request);
+
+    let mut push = AdapterUpdate::new(SourceId::Wayland, at);
+    push.wake = Some(WakeEvent::IndependentInput);
+    publish.send(push.clone()).unwrap();
+
+    // Drive the worker explicitly so the push arrives during the pull.
+    let pending = requests.try_recv().unwrap();
+    let mut measured = AdapterUpdate::new(SourceId::KWin, at + Duration::from_secs(1));
+    measured.inhibition = Some(InhibitionStatus::Clear);
+    publish.send(measured.clone()).unwrap();
+    pending.complete(PullOutcome::Updated);
+
+    assert_eq!(completion.try_recv().unwrap(), PullOutcome::Updated);
+    assert_eq!(updates.try_recv().unwrap(), push);
+    assert_eq!(updates.try_recv().unwrap(), measured);
+    assert_eq!(updates.try_recv(), Err(mpsc::TryRecvError::Empty));
 }
 
 #[test]
