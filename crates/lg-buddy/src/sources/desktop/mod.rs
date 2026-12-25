@@ -54,6 +54,9 @@ fn wait_for_retry(stop: &AtomicBool) {
 }
 
 #[cfg(test)]
+mod contract_tests;
+
+#[cfg(test)]
 mod tests {
     use super::ActivityStatus;
 
