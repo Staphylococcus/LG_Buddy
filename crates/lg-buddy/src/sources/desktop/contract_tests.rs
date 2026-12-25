@@ -228,11 +228,14 @@ fn fresh_pull_and_push_publish_on_the_same_channel_before_completion() {
     let mut measured = AdapterUpdate::new(SourceId::KWin, at + Duration::from_secs(1));
     measured.inhibition = Some(InhibitionStatus::Clear);
     publish.send(measured.clone()).unwrap();
-    pending.complete(PullOutcome::Updated);
 
-    assert_eq!(completion.try_recv().unwrap(), PullOutcome::Updated);
+    // Observe both publications while the pull is still pending.
     assert_eq!(updates.try_recv().unwrap(), push);
     assert_eq!(updates.try_recv().unwrap(), measured);
+    assert_eq!(completion.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    pending.complete(PullOutcome::Updated);
+    assert_eq!(completion.try_recv().unwrap(), PullOutcome::Updated);
     assert_eq!(updates.try_recv(), Err(mpsc::TryRecvError::Empty));
 }
 
