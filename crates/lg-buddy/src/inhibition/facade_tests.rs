@@ -63,6 +63,20 @@ fn update(source: SourceId, at: Instant, status: InhibitionStatus) -> AdapterUpd
     update
 }
 
+fn apply_measurement(
+    gate: &mut Inhibition,
+    request: PullRequest,
+    at: Instant,
+    status: InhibitionStatus,
+) {
+    let (tx, updates) = mpsc::channel();
+    request
+        .publish(&tx, update(PowerDevil, at, status))
+        .unwrap();
+    gate.apply(&updates.try_recv().unwrap());
+    request.complete(PullOutcome::Updated);
+}
+
 #[test]
 fn local_reads_keep_the_same_observation_under_either_preference_without_pulling() {
     let now = Instant::now();
@@ -186,8 +200,11 @@ fn final_gate_waits_for_each_pull_and_uses_the_published_observations_once() {
         Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power), (KWin, kwin)]);
     assert!(!gate.can_blank(now));
     let (tx, updates) = mpsc::channel();
-    tx.send(update(PowerDevil, now, Inhibited)).unwrap();
-    calls.try_recv().unwrap().complete(PullOutcome::Updated);
+    let request = calls.try_recv().unwrap();
+    request
+        .publish(&tx, update(PowerDevil, now, Inhibited))
+        .unwrap();
+    request.complete(PullOutcome::Updated);
     other.try_recv().unwrap().complete(PullOutcome::Failed);
     // Both completions are ready while the runner still has the update queued.
     assert!(!gate.can_blank(now));
@@ -203,8 +220,7 @@ fn final_gate_waits_for_each_pull_and_uses_the_published_observations_once() {
 
     let released = now + SECOND;
     assert!(!gate.can_blank(released));
-    gate.apply(&update(PowerDevil, released, Clear));
-    calls.try_recv().unwrap().complete(PullOutcome::Updated);
+    apply_measurement(&mut gate, calls.try_recv().unwrap(), released, Clear);
     assert!(!gate.can_blank(released));
     assert!(gate.diagnostics().unwrap().checking);
     other.try_recv().unwrap().complete(PullOutcome::Unchanged);
@@ -231,7 +247,7 @@ fn queued_clear_from_replaced_pull_cannot_satisfy_the_new_check() {
     assert!(!gate.can_blank(now));
     let first = calls.try_recv().unwrap();
     tx.send(update(Gnome, now, Absent)).unwrap();
-    tx.send(update(PowerDevil, now, Clear)).unwrap();
+    first.publish(&tx, update(PowerDevil, now, Clear)).unwrap();
     first.complete(PullOutcome::Updated);
 
     // The GNOME change invalidates the first attempt before its clear reaches the gate.
@@ -239,7 +255,9 @@ fn queued_clear_from_replaced_pull_cannot_satisfy_the_new_check() {
     assert!(!gate.can_blank(now));
     let replacement = calls.try_recv().unwrap();
     gate.apply(&updates.try_recv().unwrap());
-    tx.send(update(PowerDevil, now, Inhibited)).unwrap();
+    replacement
+        .publish(&tx, update(PowerDevil, now, Inhibited))
+        .unwrap();
     replacement.complete(PullOutcome::Updated);
     assert!(
         !gate.can_blank(now),
@@ -254,50 +272,79 @@ fn queued_clear_from_replaced_pull_cannot_satisfy_the_new_check() {
 
 #[test]
 fn unchanged_replacement_waits_for_the_queued_reading_it_confirms() {
-    let now = Instant::now();
-    let (power, calls) = pull();
-    let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
-    let (tx, updates) = mpsc::channel();
-    assert!(!gate.can_blank(now));
-    let first = calls.try_recv().unwrap();
-    tx.send(update(PowerDevil, now, Inhibited)).unwrap();
-    first.complete(PullOutcome::Updated);
-    gate.cancel();
+    for cancel_before_reply in [false, true] {
+        let now = Instant::now();
+        let (power, calls) = pull();
+        let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
+        let (tx, updates) = mpsc::channel();
+        assert!(!gate.can_blank(now));
+        let first = calls.try_recv().unwrap();
+        first
+            .publish(&tx, update(PowerDevil, now, Inhibited))
+            .unwrap();
+        if cancel_before_reply {
+            gate.cancel();
+            first.complete(PullOutcome::Updated);
+        } else {
+            first.complete(PullOutcome::Updated);
+            gate.cancel();
+        }
 
-    assert!(!gate.can_blank(now));
-    calls.try_recv().unwrap().complete(PullOutcome::Unchanged);
-    assert!(!gate.can_blank(now));
-    assert!(gate.diagnostics().unwrap().checking);
-    gate.apply(&updates.try_recv().unwrap());
-    assert!(!gate.can_blank(now));
-    assert!(!gate.diagnostics().unwrap().pull.as_ref().unwrap().allowed);
+        assert!(!gate.can_blank(now));
+        calls.try_recv().unwrap().complete(PullOutcome::Unchanged);
+        assert!(!gate.can_blank(now));
+        assert!(gate.diagnostics().unwrap().checking);
+        gate.apply(&updates.try_recv().unwrap());
+        assert!(!gate.can_blank(now));
+        assert!(!gate.diagnostics().unwrap().pull.as_ref().unwrap().allowed);
+    }
 }
 
 #[test]
 fn cancelling_an_in_flight_pull_breaks_continuity_before_clear_recovery() {
-    let now = Instant::now();
-    let (power, calls) = pull();
-    let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
-    assert!(!gate.can_blank(now));
-    gate.apply(&update(PowerDevil, now, Inhibited));
-    calls.try_recv().unwrap().complete(PullOutcome::Updated);
-    assert!(!gate.can_blank(now));
+    for delayed in [false, true] {
+        let now = Instant::now();
+        let (power, calls) = pull();
+        let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
+        assert!(!gate.can_blank(now));
+        let (tx, updates) = mpsc::channel();
+        let first = calls.try_recv().unwrap();
+        first
+            .publish(&tx, update(PowerDevil, now, Inhibited))
+            .unwrap();
+        first.complete(PullOutcome::Updated);
+        if delayed {
+            gate.cancel();
+        } else {
+            gate.apply(&updates.try_recv().unwrap());
+            assert!(!gate.can_blank(now));
+        }
 
-    assert!(!gate.can_blank(now + SECOND));
-    let interrupted = calls.try_recv().unwrap();
-    gate.cancel();
-    assert!(interrupted.is_cancelled());
-    interrupted.complete(PullOutcome::Unchanged);
+        assert!(!gate.can_blank(now + SECOND));
+        let interrupted = calls.try_recv().unwrap();
+        gate.cancel();
+        assert!(interrupted.is_cancelled());
+        interrupted
+            .publish(&tx, update(PowerDevil, now + SECOND, Clear))
+            .unwrap();
+        interrupted.complete(PullOutcome::Updated);
+        if delayed {
+            gate.apply(&updates.try_recv().unwrap());
+        }
+        assert!(
+            updates.try_recv().is_err(),
+            "cancellation must discard the late answer"
+        );
 
-    let recovered = now + SECOND * 2;
-    assert!(!gate.can_blank(recovered));
-    gate.apply(&update(PowerDevil, recovered, Clear));
-    calls.try_recv().unwrap().complete(PullOutcome::Updated);
-    assert!(
-        gate.can_blank(recovered),
-        "recovery must not start a release delay"
-    );
-    assert_eq!(gate.diagnostics().unwrap().release_not_before, None);
+        let recovered = now + SECOND * 2;
+        assert!(!gate.can_blank(recovered));
+        apply_measurement(&mut gate, calls.try_recv().unwrap(), recovered, Clear);
+        assert!(
+            gate.can_blank(recovered),
+            "recovery must not start a release delay"
+        );
+        assert_eq!(gate.diagnostics().unwrap().release_not_before, None);
+    }
 }
 
 #[test]
@@ -307,8 +354,7 @@ fn failure_is_neutral_cancellation_has_no_verdict_and_both_break_continuity() {
         let (power, calls) = pull();
         let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
         assert!(!gate.can_blank(now));
-        gate.apply(&update(PowerDevil, now, Inhibited));
-        calls.try_recv().unwrap().complete(PullOutcome::Updated);
+        apply_measurement(&mut gate, calls.try_recv().unwrap(), now, Inhibited);
         assert!(!gate.can_blank(now));
 
         assert!(!gate.can_blank(now + SECOND));
@@ -318,8 +364,7 @@ fn failure_is_neutral_cancellation_has_no_verdict_and_both_break_continuity() {
 
         let recovered = now + SECOND * 2;
         assert!(!gate.can_blank(recovered));
-        gate.apply(&update(PowerDevil, recovered, Clear));
-        calls.try_recv().unwrap().complete(PullOutcome::Updated);
+        apply_measurement(&mut gate, calls.try_recv().unwrap(), recovered, Clear);
         assert!(gate.can_blank(recovered));
         assert_eq!(gate.diagnostics().unwrap().release_not_before, None);
     }

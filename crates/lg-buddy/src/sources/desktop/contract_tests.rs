@@ -227,7 +227,7 @@ fn fresh_pull_and_push_publish_on_the_same_channel_before_completion() {
     let pending = requests.try_recv().unwrap();
     let mut measured = AdapterUpdate::new(SourceId::KWin, at + Duration::from_secs(1));
     measured.inhibition = Some(InhibitionStatus::Clear);
-    publish.send(measured.clone()).unwrap();
+    pending.publish(&publish, measured.clone()).unwrap();
 
     // Observe both publications while the pull is still pending.
     assert_eq!(updates.try_recv().unwrap(), push);

@@ -160,11 +160,19 @@ for activity scheduling. Neither read starts a PowerDevil or KWin query.
 
 At the automatic blanking deadline, `can_blank(now)` checks the preference,
 push state, fresh pull results and release delay. A changed push status
-cancels a pending check. An unchanged refresh preserves it. Pull replies
-and observations use separate channels, so an `Updated` reply waits for
-the runner to apply that source's inhibition update. An unchanged reply
-needs no new update. Failure drops that source's denial. Cancellation
-gives the attempt no verdict.
+cancels a pending check. An unchanged refresh preserves it.
+
+Inhibition adapters use `request.publish` to send their observation on
+the runner's channel before completing the request. Each source numbers
+its pulls so the gate can match a reply to its observation even when
+two readings share a timestamp. An `Updated` reply waits for that pull's
+update. An `Unchanged` reply needs no new update, but the runner must
+first apply the previous reading it confirms.
+
+Failure drops that source's denial. Cancellation discards the verdict.
+If cancellation interrupts a measurement, the next clear reading counts
+as recovery. A delayed observation from before the interruption cannot
+turn recovery into a release.
 
 Only a source's transition from `Inhibited` to `Clear` starts the delay,
 using the observation time. Absence, loss and recovery cannot start it.
