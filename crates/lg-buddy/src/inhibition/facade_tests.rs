@@ -204,6 +204,124 @@ fn unchanged_refresh_preserves_the_check_but_push_changes_cancel_it_and_isolate_
 }
 
 #[test]
+fn repeated_long_unavailability_preserves_the_pending_check() {
+    let now = Instant::now();
+    for len in [512, 513, 1000] {
+        let (power, calls) = pull();
+        let mut gate = Inhibition::from_capabilities(
+            &config(true),
+            DELAY,
+            [(Gnome, push()), (PowerDevil, power)],
+        );
+        let reason = Unavailable("é".repeat(len));
+        gate.apply(&update(Gnome, now, reason.clone()));
+        assert!(!gate.can_blank(now));
+        let request = calls.try_recv().unwrap();
+        gate.apply(&update(Gnome, now + SECOND, reason));
+        assert!(!request.is_cancelled(), "identical {len}-character refresh");
+        assert_eq!(
+            gate.maintained().contributions[0].diagnostics.status,
+            Unavailable("é".repeat(512))
+        );
+        assert!(!gate.can_blank(now + SECOND));
+        assert!(calls.try_recv().is_err());
+        gate.apply(&update(
+            Gnome,
+            now + SECOND,
+            Unavailable("different failure".into()),
+        ));
+        assert!(request.is_cancelled());
+    }
+}
+
+#[test]
+fn gate_waits_for_the_replacement_owners_reading_from_the_same_pull() {
+    for delayed in [false, true] {
+        let start = Instant::now();
+        let (power, calls) = pull();
+        let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
+        assert!(!gate.can_blank(start));
+        apply_measurement(&mut gate, calls.try_recv().unwrap(), start, Inhibited);
+        assert!(!gate.can_blank(start));
+
+        let now = start + SECOND;
+        assert!(!gate.can_blank(now));
+        let request = calls.try_recv().unwrap();
+        let (tx, updates) = mpsc::channel();
+        request
+            .publish(
+                &tx,
+                update(PowerDevil, now, Unavailable("owner changed".into())),
+            )
+            .unwrap();
+        request
+            .publish(&tx, update(PowerDevil, now, Inhibited))
+            .unwrap();
+        request.complete(PullOutcome::Updated);
+        gate.apply(&updates.try_recv().unwrap());
+        if delayed {
+            assert!(
+                !gate.can_blank(now),
+                "the new owner's denial is still queued"
+            );
+            assert!(gate.diagnostics().unwrap().checking);
+        }
+        gate.apply(&updates.try_recv().unwrap());
+        assert!(!gate.can_blank(now));
+        assert!(!gate.diagnostics().unwrap().pull.as_ref().unwrap().allowed);
+    }
+}
+
+#[test]
+fn unchanged_replacement_waits_for_all_publications_from_the_cancelled_check() {
+    let now = Instant::now();
+    let (power, calls) = pull();
+    let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
+    let (tx, updates) = mpsc::channel();
+    assert!(!gate.can_blank(now));
+    let first = calls.try_recv().unwrap();
+    first.publish(&tx, update(PowerDevil, now, Absent)).unwrap();
+    gate.apply(&updates.try_recv().unwrap());
+    first
+        .publish(&tx, update(PowerDevil, now, Inhibited))
+        .unwrap();
+    gate.cancel();
+    first.complete(PullOutcome::Updated);
+    assert!(!gate.can_blank(now));
+    calls.try_recv().unwrap().complete(PullOutcome::Unchanged);
+    assert!(!gate.can_blank(now));
+    assert!(gate.diagnostics().unwrap().checking);
+    gate.apply(&updates.try_recv().unwrap());
+    assert!(!gate.can_blank(now));
+    assert!(!gate.diagnostics().unwrap().pull.as_ref().unwrap().allowed);
+}
+
+#[test]
+fn a_confirmed_release_within_the_first_pull_starts_the_delay() {
+    let start = Instant::now();
+    let released = start + SECOND;
+    let (power, calls) = pull();
+    let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
+    let (tx, updates) = mpsc::channel();
+    assert!(!gate.can_blank(start));
+    let request = calls.try_recv().unwrap();
+    request
+        .publish(&tx, update(PowerDevil, start, Inhibited))
+        .unwrap();
+    request
+        .publish(&tx, update(PowerDevil, released, Clear))
+        .unwrap();
+    request.complete(PullOutcome::Updated);
+    gate.apply(&updates.try_recv().unwrap());
+    gate.apply(&updates.try_recv().unwrap());
+    assert!(!gate.can_blank(released));
+    assert_eq!(
+        gate.diagnostics().unwrap().release_not_before,
+        Some(released + DELAY)
+    );
+}
+
+#[test]
 fn final_gate_waits_for_each_pull_and_uses_the_published_observations_once() {
     let now = Instant::now();
     let (power, calls) = pull();
