@@ -71,14 +71,18 @@ These are the semantic events the runtime should reason about.
 
 ## Source adapter contracts
 
-The interfaces below define the migration path for [#372](https://github.com/Staphylococcus/LG_Buddy/issues/372).
-The [current runtime](#runtime-contract) still uses the existing desktop
-collector and inhibition workers until the runner integration step.
+The [native runner](../crates/lg-buddy/src/session/runner/native.rs) uses
+the [source contracts](https://github.com/Staphylococcus/LG_Buddy/issues/372)
+for activity and inhibition. The table shows the target capabilities. At
+[#376](https://github.com/Staphylococcus/LG_Buddy/issues/376) GNOME still
+uses its existing push watches and separate SessionManager loop. It supplies
+no pull activity handle yet.
 
 The runner constructs one `SourceAdapter` per source, takes the selected
 capability handles and hands the source to one worker. `run` consumes the
-source. The runner signals shutdown through the stop flag and joins the
-worker. The adapter owns protocol connections, reconciliation and recovery.
+source. On shutdown the runner disconnects the queue, cancels requests,
+sets the stop flag, wakes parked workers and joins them. The adapter owns
+protocol connections, reconciliation and recovery.
 Facades share handles without starting or stopping the source.
 
 | Source | Push activity | Pull activity | Push inhibition | Pull inhibition |
@@ -186,13 +190,11 @@ The gate leaves the engine's denied deadline intact.
 
 ### Inactivity scheduling
 
-[Step 4](https://github.com/Staphylococcus/LG_Buddy/issues/375) adds scheduling
-to `InactivityEngine`. The current runner keeps its existing event path until
-[#376](https://github.com/Staphylococcus/LG_Buddy/issues/376).
-
-The engine takes the Activity evaluation and the Inhibition facade's
-`blocks_blanking()` result separately. A new evaluation replaces the previous
-estimate. Accepted input and eligible provider events retain their original
+The runner applies each update to both facades before calling
+`InactivityEngine::observe_update` once. It passes the changed Activity
+evaluation, the Inhibition facade's `blocks_blanking()` result when inhibition
+changes, and any wake with its original timestamp. A new evaluation replaces
+the previous estimate. Accepted input and eligible provider events retain their original
 times even if a later measurement moves the estimate earlier or removes it.
 The engine uses monitor startup only when it has no activity timestamp.
 A measurement can place the last activity before startup.
@@ -220,27 +222,40 @@ automatic blanking at expiry.
 
 The engine requests independent input from the automatic or DPMS blank
 instant, or from one second after lock. The runner must arrange this watch
-before dispatching the screen action. Measurements alone cannot restore the
-picture or change the power-off countdown. A successful blank starts that
-countdown at completion.
+before dispatching the screen action. When the ownership marker indicates
+a pending restore at startup, the runner requests input from the start
+instant. Activity keeps that request for sources that become available
+later. Measurements alone cannot restore the picture or change the
+power-off countdown. The countdown starts when blanking succeeds.
 
 ## Runtime Contract
 
-Native sources publish activity observations with an `EventSource` and original
-observation time. In automatic operation the runner starts GNOME/Mutter and
+The runner uses one bounded channel for adapter updates, logind events,
+DPMS and diagnostics. Sources publish directly into that queue before
+completing a query. If the runner cancels a query while its publisher waits
+for space, the queue discards that reply. The runner still applies every
+observation that entered the queue before cancellation. It drains the queue
+before evaluating a reply or acting on a deadline. It attributes gamepad input to
+`AuxiliaryInput` and native desktop wakes to `DesktopSession`.
+
+In automatic operation the runner starts GNOME/Mutter and
 native Wayland adapters once. Each adapter owns discovery, subscriptions,
 validation and reconnection, including interfaces that appear after startup.
 Explicit `gnome` and `wayland` configurations restrict activity to that source.
 The compatibility `detect-backend` presentation remains until #218; its single
 reported value does not select the automatic runtime's source set.
 
-`session/activity.rs` keeps bounded contributions per source and activity
-kind. Newer observations replace pending observations of the same kind. Delivery
-preserves the original monotonic time without deduplicating across sources or
-kinds. The inactivity engine decides how each observation affects policy;
-overlapping reports do not extend a deadline beyond their observation times or
-repeat an already completed restore. Valid observations survive a later
-connection failure; transport loss does not undo activity that already happened.
+The runner keeps 64 queue slots and reserves space at the tail for one
+additional batch of desktop wakes. Even when all 64 slots hold earlier
+messages, the first wake can enter the queue while the runner waits for the
+TV. The GNOME adapter can then rearm its one-shot Mutter watch. Wakes share the
+batch and keep the latest timestamp per source and kind. The runner processes
+the batch in timestamp order. A combined update, pull publication, availability
+change, lock, DPMS event or other message ends the batch and keeps its place
+in the queue. The inactivity engine
+decides how each observation affects policy. Overlapping reports do not
+extend a deadline beyond their observation times or repeat a restore.
+The engine retains valid input history across connection failures.
 Connection handles, owner changes and obsolete protocol objects stay private to
 each adapter. Input received during setup is delivered immediately without a
 separate readiness gate in the collector.
@@ -269,21 +284,26 @@ public screen commands; see the [user guide](user-guide.md#external-idle-automat
 An adapter can supply activity, inhibition, or both. Each capability independently
 uses push or pull according to its source. Activity observations stay in the
 activity path. The native monitor starts GNOME's push inhibition and PowerDevil/KWin
-pull inhibition independently of the configured activity sources. Their only
-policy meeting point is `can_blank()` at an automatic idle-blanking decision.
+pull inhibition independently of the configured activity sources. The GNOME
+push state informs activity scheduling. Only `can_blank()` authorizes
+automatic idle blanking.
 
 The inactivity engine invokes this Boolean gate only when its ordinary activity
 deadline is due. A false result leaves the deadline and phase untouched. Explicit
 lock, restore/ownership and post-blank power-off retain their existing semantics.
-The runner checks deadlines at a bounded 50 ms cadence, so a denied deadline
-does not cause a busy loop.
+The runner checks deadlines after draining messages and waits up to 50 ms
+for the next message. A denied deadline cannot cause a busy loop.
 
 `Inhibition` owns the source sections, honoring preference, release delay and
-pending pull work. Push workers live with the facade; one pull worker retains
-adapter diagnostic history and services bounded requests. Each attempt has its
-own cancellation flag and reply channel. Input, activity availability changes,
+pending pull work. The runner starts each adapter once. PowerDevil and
+KWin each service one read at a time and retain only the latest pending
+request. A new check replaces cancelled work even while an earlier D-Bus
+call finishes. Each attempt has its own cancellation flag and each source
+has its own reply channel. Input, activity availability changes,
 logind sleep/resume or owner changes, configuration changes and shutdown discard
-affected pending checks. The logind observer supplies cancellation separately
+affected pending checks. When a desktop retries a connection and reports
+the same failure, the runner preserves the current check, retry deadline
+and release history. The logind observer supplies cancellation separately
 from activity and never duplicates the lifecycle service's TV actions.
 
 `can_blank()` performs no protocol I/O. Pending work returns false for that

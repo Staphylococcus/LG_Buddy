@@ -1,8 +1,10 @@
 //! GNOME's inhibition capability. It does not depend on Mutter, ScreenSaver,
 //! activity observations, the honoring preference, or TV actions.
 
+use super::super::{AdapterUpdate, SourceId, UpdateSender};
+use crate::inhibition::{InhibitionStatus, PushInhibition};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::inhibition::{InhibitionEvaluation, InhibitionState, PushInhibitionAdapter};
@@ -21,11 +23,13 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct GnomeInhibition {
     state: Mutex<InhibitionState>,
+    updates: OnceLock<UpdateSender>,
 }
 
 impl Default for GnomeInhibition {
     fn default() -> Self {
         Self {
+            updates: OnceLock::new(),
             state: Mutex::new(InhibitionState::new("gnome-session-manager")),
         }
     }
@@ -52,12 +56,34 @@ impl PushInhibitionAdapter for GnomeInhibition {
     }
 }
 
+impl PushInhibition for GnomeInhibition {
+    fn is_available(&self) -> bool {
+        matches!(
+            self.evaluate().diagnostics.status,
+            InhibitionStatus::Clear | InhibitionStatus::Inhibited
+        )
+    }
+}
+
 impl GnomeInhibition {
+    pub(in crate::sources::desktop) fn publish_to(&self, updates: UpdateSender) {
+        assert!(self.updates.set(updates).is_ok());
+    }
+
+    fn publish(&self, at: Instant) {
+        if let Some(updates) = self.updates.get() {
+            let mut update = AdapterUpdate::new(SourceId::Gnome, at);
+            update.inhibition = Some(self.evaluate().diagnostics.status);
+            let _ = updates.send(update);
+        }
+    }
+
     fn unavailable(&self, reason: impl std::fmt::Display) {
         self.state
             .lock()
             .expect("GNOME inhibition state")
             .unavailable(reason);
+        self.publish(Instant::now());
     }
 
     fn watch(
@@ -85,6 +111,7 @@ impl GnomeInhibition {
 
         if !bus.name_has_owner(SERVICE)? {
             self.state.lock().expect("GNOME inhibition state").absent();
+            self.publish(Instant::now());
             return Ok(());
         }
         let owner = get_name_owner(bus, SERVICE)?;
@@ -142,6 +169,7 @@ impl GnomeInhibition {
                     .lock()
                     .expect("GNOME inhibition state")
                     .observe(inhibited, observed_at);
+                self.publish(observed_at);
                 return Ok(());
             }
         }

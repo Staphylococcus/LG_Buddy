@@ -76,7 +76,7 @@ impl PowerDevilInhibition {
     }
 }
 
-fn read(
+pub(super) fn read(
     bus: &mut impl SessionBusClient,
     cancelled: &AtomicBool,
 ) -> Result<Option<(String, bool, Instant)>, SessionBusError> {

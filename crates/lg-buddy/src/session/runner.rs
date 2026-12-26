@@ -18,12 +18,14 @@ use crate::backend::{
 };
 use crate::config::{
     load_config, load_current_config, normalize_idle_timeout_secs, parse_idle_timeout_secs,
-    resolve_config_path_from_env, ConfigPathError, ScreenBackend, DEFAULT_IDLE_TIMEOUT,
+    resolve_config_path_from_env, Config, ConfigPathError, ScreenBackend, DEFAULT_IDLE_TIMEOUT,
 };
 use crate::events::{EventSource, RuntimeEvent};
 use crate::inhibition::Inhibition;
 use crate::lifecycle::LifecycleEvent;
-use crate::session::activity::{ActivityContributions, ActivitySource};
+use crate::session::activity::{
+    ActivityContributions, ActivityState, ObservationMode, PushActivity, WakeEvent,
+};
 use crate::session::gamepad::{
     open_system_gamepad_activity_source, open_system_gamepad_device_event_monitor,
     SystemGamepadActivitySource, SystemGamepadDeviceEventMonitor,
@@ -33,12 +35,12 @@ use crate::session::monitor_diagnostics::MonitorDiagnostics;
 use crate::session::{SessionEvent, SessionObservation};
 use crate::session_bus::{new_system_bus_client, SessionBusClient};
 use crate::session_notifications::spawn_session_notification_service;
-use crate::sources::desktop::gnome::inhibition::GnomeInhibition;
-use crate::sources::desktop::gnome::{monitor_test_timeout, GnomeSource};
-use crate::sources::desktop::kwin::KWinInhibition;
-use crate::sources::desktop::powerdevil::PowerDevilInhibition;
+use crate::sources::desktop::gnome::monitor_test_timeout;
+use crate::sources::desktop::runtime::{DesktopSource, KdeSource};
 use crate::sources::desktop::wayland::WaylandSource;
-use crate::sources::desktop::{ActivityAdapter, ActivityStatus};
+use crate::sources::desktop::{
+    ActivityStatus, AdapterUpdate, SourceAdapter, SourceId, UpdateSender,
+};
 use crate::sources::linux::dpms::{spawn_dpms_blank_observer, DpmsBlankObserver};
 use crate::sources::linux::logind::{
     acquire_sleep_delay_inhibitor, add_logind_signal_match, map_prepare_for_sleep_signal,
@@ -46,6 +48,9 @@ use crate::sources::linux::logind::{
 };
 use crate::state::{ScreenOwnershipMarker, StateScope};
 use crate::RunError;
+
+mod native;
+use native::{NativeRunner, RunnerSender};
 
 const GAMEPAD_ACTIVITY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const GAMEPAD_ACTIVITY_REFRESH_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -845,45 +850,47 @@ fn run_composed_monitor<W: Write, E: SessionActionExecutor>(
     wayland: Option<WaylandSource>,
     snapshot: &MonitorDiagnostics,
 ) -> Result<(), SessionRunnerError> {
-    let mut adapters: Vec<(ActivitySource, Arc<dyn ActivityAdapter>)> = Vec::new();
-    if configured != ScreenBackend::Wayland {
-        adapters.push((ActivitySource::Gnome, Arc::new(GnomeSource::default())));
+    let current = match resolve_config_path_from_env() {
+        Ok(path) => Some(
+            load_current_config(&path).map_err(|err| SessionRunnerError::Failed {
+                backend: configured,
+                message: format!("failed to load inhibition config: {err}"),
+            })?,
+        ),
+        Err(ConfigPathError::NotConfigured) => None,
+        Err(error) => {
+            return Err(SessionRunnerError::Failed {
+                backend: configured,
+                message: error.to_string(),
+            })
+        }
+    };
+    let mut sources: Vec<Box<dyn SourceAdapter>> = Vec::new();
+    if configured != ScreenBackend::Wayland || current.is_some() {
+        sources.push(Box::new(DesktopSource::gnome(
+            configured != ScreenBackend::Wayland,
+            current.is_some(),
+        )));
     }
     if configured != ScreenBackend::Gnome {
-        adapters.push((
-            ActivitySource::Wayland,
-            Arc::new(wayland.unwrap_or_default()),
-        ));
+        sources.push(Box::new(DesktopSource::wayland(
+            wayland.unwrap_or_default(),
+        )));
     }
-    let workers = adapters.clone();
-    run_native_session_monitor(
+    if current.is_some() {
+        for id in [SourceId::PowerDevil, SourceId::KWin] {
+            sources.push(Box::new(KdeSource::new(id)));
+        }
+    }
+    run_native_session_monitor_with_lock_monitor(
         writer,
         dispatcher,
         configured,
-        &adapters,
+        sources,
         snapshot,
-        move |_sender, contributions, stop| {
-            thread::spawn(move || {
-                let workers: Vec<_> = workers
-                    .into_iter()
-                    .map(|(source, adapter)| {
-                        let contributions = Arc::clone(&contributions);
-                        let stop = Arc::clone(&stop);
-                        thread::spawn(move || {
-                            adapter.run(
-                                Arc::new(move |observation| {
-                                    contributions.publish(source, observation);
-                                }),
-                                &stop,
-                            );
-                        })
-                    })
-                    .collect();
-                for worker in workers {
-                    let _ = worker.join();
-                }
-            })
-        },
+        current.as_ref().map(|c| &c.config),
+        |_| None,
+        |sender| Some(spawn_logind_lock_monitor(sender)),
         |sender| {
             Some(spawn_dpms_blank_observer(move |observed_at| {
                 sender
@@ -897,73 +904,14 @@ fn run_composed_monitor<W: Write, E: SessionActionExecutor>(
     )
 }
 
-fn run_native_session_monitor<W, E, S, D>(
-    writer: &mut W,
-    dispatcher: &mut SessionEventDispatcher<E>,
-    backend: ScreenBackend,
-    adapters: &[(ActivitySource, Arc<dyn ActivityAdapter>)],
-    snapshot: &MonitorDiagnostics,
-    spawn_monitor: S,
-    spawn_dpms_monitor: D,
-) -> Result<(), SessionRunnerError>
-where
-    W: Write,
-    E: SessionActionExecutor,
-    S: FnOnce(
-        mpsc::Sender<RunnerMessage>,
-        Arc<ActivityContributions>,
-        Arc<AtomicBool>,
-    ) -> JoinHandle<()>,
-    D: FnOnce(mpsc::Sender<RunnerMessage>) -> Option<DpmsBlankObserver>,
-{
-    // Assemble production inhibition here, alongside the production lock
-    // observer. Tests can omit it instead of relying on an installed config
-    // and real desktop inhibition services.
-    let inhibition = match resolve_config_path_from_env() {
-        Ok(path) => {
-            let current = load_current_config(&path).map_err(|err| SessionRunnerError::Failed {
-                backend,
-                message: format!("failed to load inhibition config: {err}"),
-            })?;
-            Some(Inhibition::new(
-                &current.config,
-                Duration::from_millis(resolve_idle_timeout_ms()?),
-                vec![Arc::new(GnomeInhibition::default())],
-                vec![
-                    Box::new(PowerDevilInhibition::default()),
-                    Box::new(KWinInhibition::default()),
-                ],
-            ))
-        }
-        Err(ConfigPathError::NotConfigured) => None,
-        Err(error) => {
-            return Err(SessionRunnerError::Failed {
-                backend,
-                message: error.to_string(),
-            })
-        }
-    };
-    run_native_session_monitor_with_lock_monitor(
-        writer,
-        dispatcher,
-        backend,
-        adapters,
-        snapshot,
-        inhibition,
-        spawn_monitor,
-        |sender| Some(spawn_logind_lock_monitor(sender)),
-        spawn_dpms_monitor,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_native_session_monitor_with_lock_monitor<W, E, S, L, D>(
     writer: &mut W,
     dispatcher: &mut SessionEventDispatcher<E>,
     backend: ScreenBackend,
-    adapters: &[(ActivitySource, Arc<dyn ActivityAdapter>)],
+    sources: Vec<Box<dyn SourceAdapter>>,
     snapshot: &MonitorDiagnostics,
-    mut inhibition: Option<Inhibition>,
+    config: Option<&Config>,
     spawn_monitor: S,
     spawn_lock_monitor: L,
     spawn_dpms_monitor: D,
@@ -971,19 +919,15 @@ fn run_native_session_monitor_with_lock_monitor<W, E, S, L, D>(
 where
     W: Write,
     E: SessionActionExecutor,
-    S: FnOnce(
-        mpsc::Sender<RunnerMessage>,
-        Arc<ActivityContributions>,
-        Arc<AtomicBool>,
-    ) -> JoinHandle<()>,
-    L: FnOnce(mpsc::Sender<RunnerMessage>) -> Option<LogindLockObserver>,
-    D: FnOnce(mpsc::Sender<RunnerMessage>) -> Option<DpmsBlankObserver>,
+    S: FnOnce(RunnerSender) -> Option<JoinHandle<()>>,
+    L: FnOnce(RunnerSender) -> Option<LogindLockObserver>,
+    D: FnOnce(RunnerSender) -> Option<DpmsBlankObserver>,
 {
     let blank_after = Duration::from_millis(resolve_idle_timeout_ms()?);
     let power_off_after = resolve_timed_power_off_after();
     let started_at = Instant::now();
     let marker_exists = session_screen_ownership_marker_exists(backend)?;
-    let mut inactivity = if marker_exists {
+    let inactivity = if marker_exists {
         InactivityEngine::new_with_restore_pending_and_power_off_after(
             blank_after,
             power_off_after,
@@ -993,208 +937,28 @@ where
         InactivityEngine::new_with_power_off_after(blank_after, power_off_after, started_at)
     };
 
-    let (sender, receiver) = mpsc::channel();
-    let contributions = Arc::new(ActivityContributions::default());
-    let stop = Arc::new(AtomicBool::new(false));
-    let monitor_handle = spawn_monitor(
-        sender.clone(),
-        Arc::clone(&contributions),
-        Arc::clone(&stop),
+    let runner = NativeRunner::with_gamepad(
+        backend,
+        config,
+        inactivity,
+        sources,
+        resolve_gamepad_activity_source_mode(),
     );
-    let _monitor = MonitorThread {
-        stop,
-        handle: Some(monitor_handle),
-    };
-    let _gamepad_monitor = spawn_gamepad_activity_thread(sender.clone());
-    let _logind_lock_monitor = spawn_lock_monitor(sender.clone());
-    let _dpms_monitor = spawn_dpms_monitor(sender.clone());
-    let test_timeout = monitor_test_timeout();
-    let mut last_diagnostics = Vec::new();
-
-    loop {
-        if test_timeout_reached(started_at, test_timeout) {
-            break;
-        }
-        for (_, observation, observed_at) in contributions.drain() {
-            if let Some(inhibition) = &mut inhibition {
-                inhibition.cancel();
-            }
-            handle_inactivity_observation(
-                writer,
-                dispatcher,
-                &mut inactivity,
-                EventSource::DesktopSession,
-                observation,
-                observed_at,
-            )?;
-        }
-        let diagnostics: Vec<_> = adapters
-            .iter()
-            .map(|(source, adapter)| (*source, adapter.status()))
-            .collect();
-        if diagnostics != last_diagnostics {
-            if let Some(inhibition) = &mut inhibition {
-                inhibition.cancel();
-            }
-            for (source, status) in &diagnostics {
-                let detail = match status {
-                    ActivityStatus::Available => "ready",
-                    ActivityStatus::Unavailable(reason) => reason,
-                };
-                writeln!(writer, "LG Buddy Monitor: activity source={} available={} last_activity_age_ms={:?} detail={}", source.name(), status.is_available(), contributions.latest_activity(*source).map(|at| at.elapsed().as_millis()), detail)?;
-            }
-            last_diagnostics = diagnostics;
-        }
-        snapshot.publish(
-            backend,
-            adapters,
-            &contributions,
-            inhibition.as_ref(),
-            &inactivity,
-        );
-        // A denied gate leaves the original deadline due. Keep a bounded poll
-        // cadence rather than repeatedly waiting zero time on that deadline.
-        let message = match receiver.recv_timeout(Duration::from_millis(50)) {
-            Ok(message) => message,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Read activity published while waiting before acting on a deadline.
-                for (_, observation, observed_at) in contributions.drain() {
-                    if let Some(inhibition) = &mut inhibition {
-                        inhibition.cancel();
-                    }
-                    handle_inactivity_observation(
-                        writer,
-                        dispatcher,
-                        &mut inactivity,
-                        EventSource::DesktopSession,
-                        observation,
-                        observed_at,
-                    )?;
-                }
-                if adapters
-                    .iter()
-                    .any(|(_, adapter)| adapter.status().is_available())
-                    || inactivity.timed_power_off_pending()
-                {
-                    let now = Instant::now();
-                    handle_inactivity_timeout(writer, dispatcher, &mut inactivity, now, || {
-                        inhibition.as_mut().is_none_or(|gate| gate.can_blank(now))
-                    })?;
-                } else if let Some(inhibition) = &mut inhibition {
-                    inhibition.cancel();
-                }
-                continue;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        if matches!(
-            &message,
-            RunnerMessage::ActivityObservation { .. }
-                | RunnerMessage::SessionEvent {
-                    event: SessionEvent::Active
-                        | SessionEvent::WakeRequested
-                        | SessionEvent::UserActivity
-                        | SessionEvent::Lock
-                        | SessionEvent::Unlock
-                        | SessionEvent::BeforeSleep
-                        | SessionEvent::AfterResume,
-                    ..
-                }
-        ) {
-            if let Some(inhibition) = &mut inhibition {
-                inhibition.cancel();
-            }
-        }
-        match message {
-            RunnerMessage::ActivityObservation {
-                source,
-                observation,
-                observed_at,
-            } => handle_inactivity_observation(
-                writer,
-                dispatcher,
-                &mut inactivity,
-                source,
-                observation,
-                observed_at,
-            )?,
-            // Desktop provider idle is observational; LG Buddy owns its deadline.
-            RunnerMessage::SessionEvent {
-                event: SessionEvent::Idle,
-                ..
-            } => {}
-            RunnerMessage::SessionEvent {
-                event: SessionEvent::Active,
-                source,
-                observed_at,
-            } => handle_inactivity_observation(
-                writer,
-                dispatcher,
-                &mut inactivity,
-                source,
-                InactivityObservation::ProviderActive,
-                observed_at,
-            )?,
-            RunnerMessage::SessionEvent {
-                event: SessionEvent::WakeRequested,
-                source,
-                observed_at,
-            } => handle_inactivity_observation(
-                writer,
-                dispatcher,
-                &mut inactivity,
-                source,
-                InactivityObservation::WakeRequested,
-                observed_at,
-            )?,
-            RunnerMessage::SessionEvent {
-                event: SessionEvent::UserActivity,
-                source,
-                observed_at,
-            } => handle_inactivity_observation(
-                writer,
-                dispatcher,
-                &mut inactivity,
-                source,
-                InactivityObservation::UserActivityObserved,
-                observed_at,
-            )?,
-            RunnerMessage::SessionEvent {
-                event: SessionEvent::Lock,
-                source,
-                observed_at,
-            } => handle_session_lock(writer, dispatcher, &mut inactivity, source, observed_at)?,
-            RunnerMessage::SessionEvent {
-                event: SessionEvent::Unlock,
-                source,
-                ..
-            } => {
-                inactivity.observe_unlock();
-                dispatcher.dispatch_event_from_source(writer, source, SessionEvent::Unlock)?;
-            }
-            RunnerMessage::SessionEvent { event, source, .. } => {
-                dispatcher.dispatch_event_from_source(writer, source, event)?;
-            }
-            RunnerMessage::SystemBlank {
-                source,
-                observed_at,
-            } => {
-                handle_system_blank(writer, dispatcher, &mut inactivity, source, observed_at)?;
-            }
-            RunnerMessage::Diagnostic(message) => {
-                writeln!(writer, "LG Buddy Monitor: {message}")?;
-            }
-            RunnerMessage::EligibilityChanged => {
-                if let Some(inhibition) = &mut inhibition {
-                    inhibition.cancel();
-                }
-            }
-            #[cfg(test)]
-            RunnerMessage::MonitorExited(result) => return result,
-        }
+    let monitor = spawn_monitor(runner.sender.clone());
+    let _logind = spawn_lock_monitor(runner.sender.clone());
+    let _dpms = spawn_dpms_monitor(runner.sender.clone());
+    // Disconnect the bounded queue before joining any producer.
+    let result = runner.run(
+        writer,
+        dispatcher,
+        snapshot,
+        started_at,
+        monitor_test_timeout(),
+    );
+    if let Some(monitor) = monitor {
+        let _ = monitor.join();
     }
-
-    Ok(())
+    result
 }
 
 fn resolve_idle_timeout_secs() -> Result<u64, SessionRunnerError> {
@@ -1315,7 +1079,7 @@ fn resolve_lifecycle_monitor_test_event_limit() -> Option<usize> {
         .filter(|value| *value > 0)
 }
 
-fn spawn_logind_lock_monitor(sender: mpsc::Sender<RunnerMessage>) -> LogindLockObserver {
+fn spawn_logind_lock_monitor(sender: RunnerSender) -> LogindLockObserver {
     let observation_sender = sender.clone();
     let lifecycle_sender = sender.clone();
     spawn_lock_observer(
@@ -1330,7 +1094,7 @@ fn spawn_logind_lock_monitor(sender: mpsc::Sender<RunnerMessage>) -> LogindLockO
 }
 
 fn report_logind_lock_monitor_error(
-    sender: &mpsc::Sender<RunnerMessage>,
+    sender: &RunnerSender,
     err: crate::sources::linux::logind::LogindSessionError,
 ) {
     let _ = sender.send(RunnerMessage::Diagnostic(format!(
@@ -1338,10 +1102,7 @@ fn report_logind_lock_monitor_error(
     )));
 }
 
-fn send_source_observation(
-    sender: &mpsc::Sender<RunnerMessage>,
-    observation: SessionObservation,
-) -> bool {
+fn send_source_observation(sender: &RunnerSender, observation: SessionObservation) -> bool {
     let message = match observation {
         SessionObservation::Event {
             event,
@@ -1366,23 +1127,46 @@ fn send_source_observation(
     sender.send(message).is_ok()
 }
 
-fn spawn_gamepad_activity_thread(sender: mpsc::Sender<RunnerMessage>) -> Option<MonitorThread> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
-    let handle = match resolve_gamepad_activity_source_mode() {
-        GamepadActivitySourceMode::Disabled => return None,
-        GamepadActivitySourceMode::Synthetic(delay) => thread::spawn(move || {
-            run_synthetic_gamepad_activity_process(sender, thread_stop, delay)
-        }),
-        GamepadActivitySourceMode::System => {
-            thread::spawn(move || run_gamepad_activity_process(sender, thread_stop))
-        }
-    };
+struct GamepadSource {
+    mode: GamepadActivitySourceMode,
+    diagnostics: RunnerSender,
+}
 
-    Some(MonitorThread {
-        stop,
-        handle: Some(handle),
-    })
+struct GamepadPush;
+impl PushActivity for GamepadPush {
+    fn is_available(&self) -> bool {
+        true
+    }
+}
+
+impl SourceAdapter for GamepadSource {
+    fn id(&self) -> SourceId {
+        SourceId::Gamepad
+    }
+    fn push_activity(&self) -> Option<Arc<dyn PushActivity>> {
+        Some(Arc::new(GamepadPush))
+    }
+    fn run(self: Box<Self>, updates: UpdateSender, stop: &AtomicBool) {
+        match self.mode {
+            GamepadActivitySourceMode::Disabled => (),
+            GamepadActivitySourceMode::Synthetic(delay) => {
+                run_synthetic_gamepad_activity_process(updates, stop, delay)
+            }
+            GamepadActivitySourceMode::System => {
+                run_gamepad_activity_process(updates, self.diagnostics, stop)
+            }
+        }
+    }
+}
+
+fn gamepad_input(at: Instant) -> AdapterUpdate {
+    let mut update = AdapterUpdate::new(SourceId::Gamepad, at);
+    update.activity = Some(crate::session::activity::ActivityObservation::Available {
+        state: ActivityState::LastActiveAt(at),
+        mode: ObservationMode::Push,
+    });
+    update.wake = Some(WakeEvent::IndependentInput);
+    update
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1414,8 +1198,8 @@ fn resolve_gamepad_activity_test_delay() -> Option<Duration> {
 }
 
 fn run_synthetic_gamepad_activity_process(
-    sender: mpsc::Sender<RunnerMessage>,
-    stop: Arc<AtomicBool>,
+    updates: UpdateSender,
+    stop: &AtomicBool,
     delay: Duration,
 ) {
     let started = Instant::now();
@@ -1432,15 +1216,11 @@ fn run_synthetic_gamepad_activity_process(
     }
 
     if !stop.load(Ordering::SeqCst) {
-        let _ = sender.send(RunnerMessage::ActivityObservation {
-            source: EventSource::AuxiliaryInput,
-            observation: InactivityObservation::UserActivityObserved,
-            observed_at: Instant::now(),
-        });
+        let _ = updates.send(gamepad_input(Instant::now()));
     }
 }
 
-fn run_gamepad_activity_process(sender: mpsc::Sender<RunnerMessage>, stop: Arc<AtomicBool>) {
+fn run_gamepad_activity_process(updates: UpdateSender, sender: RunnerSender, stop: &AtomicBool) {
     let mut diagnostics = GamepadDiagnosticEmitter::default();
     let mut event_monitor = match open_system_gamepad_device_event_monitor() {
         Ok(monitor) => Some(monitor),
@@ -1523,14 +1303,7 @@ fn run_gamepad_activity_process(sender: mpsc::Sender<RunnerMessage>, stop: Arc<A
         }
 
         if poll.activity && gamepad_activity_send_due(last_activity_sent_at, observed_at) {
-            if sender
-                .send(RunnerMessage::ActivityObservation {
-                    source: EventSource::AuxiliaryInput,
-                    observation: InactivityObservation::UserActivityObserved,
-                    observed_at,
-                })
-                .is_err()
-            {
+            if updates.send(gamepad_input(observed_at)).is_err() {
                 return;
             }
             last_activity_sent_at = Some(observed_at);
@@ -1541,6 +1314,8 @@ fn run_gamepad_activity_process(sender: mpsc::Sender<RunnerMessage>, stop: Arc<A
 }
 
 enum RunnerMessage {
+    DesktopWakes(native::WakeBatch),
+    Update(AdapterUpdate),
     EligibilityChanged,
     SystemBlank {
         source: EventSource,
@@ -1559,21 +1334,6 @@ enum RunnerMessage {
     Diagnostic(String),
     #[cfg(test)]
     MonitorExited(Result<(), SessionRunnerError>),
-}
-
-#[derive(Debug)]
-struct MonitorThread {
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl Drop for MonitorThread {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
 }
 
 fn gamepad_activity_send_due(last_sent_at: Option<Instant>, observed_at: Instant) -> bool {
@@ -1605,7 +1365,7 @@ enum GamepadDeviceEventRefresh {
 }
 
 fn gamepad_device_event_refresh_requested<M>(
-    sender: &mpsc::Sender<RunnerMessage>,
+    sender: &RunnerSender,
     diagnostics: &mut GamepadDiagnosticEmitter,
     event_monitor: &mut Option<M>,
 ) -> GamepadDeviceEventRefresh
@@ -1673,7 +1433,7 @@ struct GamepadDiagnosticEmitter {
 }
 
 impl GamepadDiagnosticEmitter {
-    fn send_all(&mut self, sender: &mpsc::Sender<RunnerMessage>, diagnostics: Vec<String>) -> bool {
+    fn send_all(&mut self, sender: &RunnerSender, diagnostics: Vec<String>) -> bool {
         for diagnostic in diagnostics {
             if self.seen.insert(diagnostic.clone())
                 && sender.send(RunnerMessage::Diagnostic(diagnostic)).is_err()
@@ -1696,6 +1456,24 @@ fn handle_inactivity_observation<W: Write, E: SessionActionExecutor>(
 ) -> Result<(), SessionRunnerError> {
     let canceled_power_off = inactivity.timed_power_off_pending();
     let decision = inactivity.observe_activity(observation, observed_at);
+    dispatch_wake(
+        writer,
+        dispatcher,
+        source,
+        observation,
+        decision,
+        canceled_power_off,
+    )
+}
+
+fn dispatch_wake<W: Write, E: SessionActionExecutor>(
+    writer: &mut W,
+    dispatcher: &mut SessionEventDispatcher<E>,
+    source: EventSource,
+    observation: InactivityObservation,
+    decision: InactivityDecision,
+    canceled_power_off: bool,
+) -> Result<(), SessionRunnerError> {
     let event = match (observation, decision) {
         (_, InactivityDecision::NoOp) => None,
         (_, InactivityDecision::BlankNow) => None,
@@ -1726,6 +1504,7 @@ fn handle_inactivity_observation<W: Write, E: SessionActionExecutor>(
     Ok(())
 }
 
+#[cfg(test)]
 fn handle_inactivity_timeout<W: Write, E: SessionActionExecutor>(
     writer: &mut W,
     dispatcher: &mut SessionEventDispatcher<E>,
@@ -1733,7 +1512,17 @@ fn handle_inactivity_timeout<W: Write, E: SessionActionExecutor>(
     observed_at: Instant,
     can_blank: impl FnOnce() -> bool,
 ) -> Result<(), SessionRunnerError> {
-    match inactivity.observe_time(observed_at, can_blank) {
+    let decision = inactivity.observe_time(observed_at, can_blank);
+    dispatch_deadline(writer, dispatcher, inactivity, decision)
+}
+
+fn dispatch_deadline<W: Write, E: SessionActionExecutor>(
+    writer: &mut W,
+    dispatcher: &mut SessionEventDispatcher<E>,
+    inactivity: &mut InactivityEngine,
+    decision: InactivityDecision,
+) -> Result<(), SessionRunnerError> {
+    match decision {
         InactivityDecision::BlankNow => handle_blank_request(
             writer,
             dispatcher,
@@ -1749,20 +1538,6 @@ fn handle_inactivity_timeout<W: Write, E: SessionActionExecutor>(
             dispatcher.dispatch_timed_power_off(writer)?;
         }
         InactivityDecision::RestoreNow | InactivityDecision::NoOp => {}
-    }
-
-    Ok(())
-}
-
-fn handle_session_lock<W: Write, E: SessionActionExecutor>(
-    writer: &mut W,
-    dispatcher: &mut SessionEventDispatcher<E>,
-    inactivity: &mut InactivityEngine,
-    source: EventSource,
-    observed_at: Instant,
-) -> Result<(), SessionRunnerError> {
-    if inactivity.observe_lock(observed_at) == InactivityDecision::BlankNow {
-        handle_blank_request(writer, dispatcher, inactivity, source, SessionEvent::Lock)?;
     }
 
     Ok(())
@@ -1809,6 +1584,7 @@ fn handle_blank_request<W: Write, E: SessionActionExecutor>(
 /// success, let the shared engine start the configured power-off countdown.
 /// If the engine has already blanked (or is past that phase) this is a no-op,
 /// so repeated observations never restart the countdown or duplicate actions.
+#[cfg(test)]
 fn handle_system_blank<W: Write, E: SessionActionExecutor>(
     writer: &mut W,
     dispatcher: &mut SessionEventDispatcher<E>,
@@ -1816,12 +1592,23 @@ fn handle_system_blank<W: Write, E: SessionActionExecutor>(
     source: EventSource,
     observed_at: Instant,
 ) -> Result<(), SessionRunnerError> {
+    let decision = inactivity.observe_provider_idle(observed_at);
+    dispatch_system_blank(writer, dispatcher, inactivity, source, decision)
+}
+
+fn dispatch_system_blank<W: Write, E: SessionActionExecutor>(
+    writer: &mut W,
+    dispatcher: &mut SessionEventDispatcher<E>,
+    inactivity: &mut InactivityEngine,
+    source: EventSource,
+    decision: InactivityDecision,
+) -> Result<(), SessionRunnerError> {
     writeln!(
         writer,
         "LG Buddy Monitor: System display blanked ({}); syncing TV blank.",
         crate::screen::event_source_label(source)
     )?;
-    if inactivity.observe_provider_idle(observed_at) == InactivityDecision::BlankNow {
+    if decision == InactivityDecision::BlankNow {
         handle_blank_request(writer, dispatcher, inactivity, source, SessionEvent::Idle)?;
     } else {
         writeln!(
@@ -2415,18 +2202,18 @@ system_sleep_wake_policy={policy}
 
     #[test]
     fn unavailable_logind_lock_monitor_reports_diagnostic_without_exiting_native_monitor() {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = super::RunnerSender::channel();
 
         report_logind_lock_monitor_error(&sender, LogindSessionError::NoCurrentGraphicalSession);
 
-        match receiver.recv().expect("availability diagnostic") {
+        match receiver.try_recv().expect("availability diagnostic") {
             RunnerMessage::Diagnostic(message) => {
                 assert!(message.contains("session lock monitoring unavailable"));
                 assert!(message.contains("no active local graphical logind session"));
             }
             _ => panic!("optional logind source must not terminate the native monitor"),
         }
-        assert!(receiver.try_recv().is_err());
+        assert!(receiver.try_recv().is_none());
     }
 
     #[test]
@@ -2587,7 +2374,7 @@ system_sleep_wake_policy={policy}
 
     #[test]
     fn gamepad_device_event_error_emits_diagnostic_and_disables_monitor() {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = super::RunnerSender::channel();
         let mut diagnostics = GamepadDiagnosticEmitter::default();
         let mut monitor = Some(FakeGamepadDeviceEventMonitor {
             result: Some(Err(io::Error::other("boom"))),
@@ -2598,7 +2385,7 @@ system_sleep_wake_policy={policy}
             GamepadDeviceEventRefresh::NotRequested
         );
         assert!(monitor.is_none());
-        match receiver.recv().expect("diagnostic") {
+        match receiver.try_recv().expect("diagnostic") {
             RunnerMessage::Diagnostic(message) => assert_eq!(
                 message,
                 "gamepad device event monitor stopped: boom; falling back to periodic reconciliation"
@@ -2609,7 +2396,7 @@ system_sleep_wake_policy={policy}
 
     #[test]
     fn gamepad_device_event_error_stops_when_diagnostic_receiver_is_disconnected() {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = super::RunnerSender::channel();
         drop(receiver);
         let mut diagnostics = GamepadDiagnosticEmitter::default();
         let mut monitor = Some(FakeGamepadDeviceEventMonitor {
@@ -3209,11 +2996,11 @@ system_sleep_wake_policy={policy}
             &mut output,
             &mut dispatcher,
             ScreenBackend::Auto,
-            &[],
+            vec![],
             &super::MonitorDiagnostics::default(),
             None,
-            |sender, _contributions, _stop| {
-                thread::spawn(move || {
+            |sender| {
+                Some(thread::spawn(move || {
                     let result = activity_receiver
                         .recv_timeout(Duration::from_secs(1))
                         .map_err(|err| super::SessionRunnerError::Failed {
@@ -3223,7 +3010,7 @@ system_sleep_wake_policy={policy}
                             ),
                         });
                     let _ = sender.send(RunnerMessage::MonitorExited(result));
-                })
+                }))
             },
             |_| None,
             |_| None,
@@ -3265,14 +3052,14 @@ system_sleep_wake_policy={policy}
             &mut output,
             &mut dispatcher,
             ScreenBackend::Wayland,
-            &[],
+            vec![],
             &super::MonitorDiagnostics::default(),
             None,
-            |sender, _contributions, _stop| {
-                thread::spawn(move || {
+            |sender| {
+                Some(thread::spawn(move || {
                     thread::sleep(Duration::from_millis(150));
                     let _ = sender.send(RunnerMessage::MonitorExited(Ok(())));
-                })
+                }))
             },
             |_| None,
             |_| None,
@@ -3314,11 +3101,11 @@ system_sleep_wake_policy={policy}
             &mut output,
             &mut dispatcher,
             ScreenBackend::Auto,
-            &[],
+            vec![],
             &super::MonitorDiagnostics::default(),
             None,
-            |sender, _contributions, _stop| {
-                thread::spawn(move || {
+            |sender| {
+                Some(thread::spawn(move || {
                     let locked_at = Instant::now();
                     for event in [SessionEvent::Lock, SessionEvent::Lock] {
                         let _ = sender.send(RunnerMessage::SessionEvent {
@@ -3360,7 +3147,7 @@ system_sleep_wake_policy={policy}
                         observed_at: locked_at + POST_LOCK_ACTIVITY_GRACE,
                     });
                     let _ = sender.send(RunnerMessage::MonitorExited(Ok(())));
-                })
+                }))
             },
             |_| None,
             |_| None,
@@ -3512,58 +3299,6 @@ system_sleep_wake_policy={policy}
         assert_eq!(dispatcher.executor.screen_on_calls, 1);
     }
     #[test]
-    fn ignored_provider_wake_does_not_discard_delayed_input_from_another_source() {
-        use super::{ActivityContributions, ActivitySource};
-        use crate::session::SessionObservation;
-
-        let sources = ActivityContributions::default();
-        let gnome = ActivitySource::Gnome;
-        let wayland = ActivitySource::Wayland;
-        let started_at = Instant::now();
-        let mut inactivity =
-            InactivityEngine::new_with_restore_pending(Duration::from_secs(5), started_at);
-        inactivity.observe_lock(started_at);
-        let mut dispatcher = SessionEventDispatcher::new(FakeActionExecutor::default());
-        let mut output = Vec::new();
-
-        for (source, observation, seconds, restores) in [
-            (gnome, InactivityObservation::WakeRequested, 3, 0),
-            (
-                wayland,
-                InactivityObservation::DesktopActivityObserved,
-                2,
-                1,
-            ),
-            (gnome, InactivityObservation::DesktopActivityObserved, 2, 1),
-        ] {
-            sources.publish(
-                source,
-                SessionObservation::Inactivity {
-                    observation,
-                    source: EventSource::DesktopSession,
-                    observed_at: started_at + Duration::from_secs(seconds),
-                },
-            );
-            for (_, observation, observed_at) in sources.drain() {
-                handle_inactivity_observation(
-                    &mut output,
-                    &mut dispatcher,
-                    &mut inactivity,
-                    EventSource::DesktopSession,
-                    observation,
-                    observed_at,
-                )
-                .unwrap();
-            }
-            assert_eq!(dispatcher.executor.screen_on_calls, restores);
-        }
-        assert_eq!(
-            inactivity.time_until_action(started_at + Duration::from_secs(3)),
-            Some(Duration::from_secs(4))
-        );
-    }
-
-    #[test]
     fn composed_sources_restore_once_without_availability_reports() {
         let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         // The shared loop's injected capabilities must not require an installed
@@ -3590,12 +3325,21 @@ system_sleep_wake_policy={policy}
             &mut output,
             &mut dispatcher,
             ScreenBackend::Auto,
-            &[],
+            vec![
+                Box::new(super::integration_tests::Quiet(super::SourceId::Gnome)),
+                Box::new(super::integration_tests::Quiet(super::SourceId::Wayland)),
+            ],
             &super::MonitorDiagnostics::default(),
             None,
-            |sender, sources, _stop| {
-                thread::spawn(move || {
-                    use super::ActivitySource;
+            |sender| {
+                Some(thread::spawn(move || {
+                    use super::SourceId as ActivitySource;
+                    let publish = |id, observation| {
+                        let update =
+                            crate::sources::desktop::runtime::desktop_update(id, observation)
+                                .unwrap();
+                        sender.send(RunnerMessage::Update(update)).unwrap();
+                    };
                     let gnome = ActivitySource::Gnome;
                     let wayland = ActivitySource::Wayland;
                     let at = Instant::now();
@@ -3604,15 +3348,15 @@ system_sleep_wake_policy={policy}
                         source: EventSource::DesktopSession,
                         observed_at: at,
                     };
-                    sources.publish(gnome, input);
-                    sources.publish(wayland, input);
+                    publish(gnome, input);
+                    publish(wayland, input);
                     let result = received
                         .recv_timeout(Duration::from_secs(1))
                         .map_err(|err| super::SessionRunnerError::Failed {
                             backend: ScreenBackend::Auto,
                             message: err.to_string(),
                         });
-                    sources.publish(
+                    publish(
                         gnome,
                         crate::session::SessionObservation::Event {
                             event: SessionEvent::WakeRequested,
@@ -3620,10 +3364,10 @@ system_sleep_wake_policy={policy}
                             observed_at: Instant::now(),
                         },
                     );
-                    sources.publish(wayland, input);
-                    thread::sleep(Duration::from_millis(100));
+                    publish(wayland, input);
+
                     let _ = sender.send(RunnerMessage::MonitorExited(result));
-                })
+                }))
             },
             |_| None,
             |_| None,
@@ -3643,3 +3387,6 @@ system_sleep_wake_policy={policy}
         assert!(output.contains("requests screen restore"));
     }
 }
+
+#[cfg(test)]
+mod integration_tests;

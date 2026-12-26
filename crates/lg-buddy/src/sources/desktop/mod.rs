@@ -1,11 +1,12 @@
 pub mod gnome;
 pub mod kwin;
 pub mod powerdevil;
+pub(crate) mod runtime;
 pub mod wayland;
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,37 @@ impl AdapterUpdate {
     }
 }
 
+/// Enqueue directly into the owner's channel. A pull's completion can only
+/// follow publication, including when the bounded runner queue is full.
+pub trait UpdateSink: Send + Sync {
+    fn send(&self, update: AdapterUpdate) -> Result<(), mpsc::SendError<AdapterUpdate>>;
+
+    /// Wait for capacity before calling PullRequest::commit.
+    fn send_pull(
+        &self,
+        request: &PullRequest,
+        update: AdapterUpdate,
+    ) -> Result<(), mpsc::SendError<AdapterUpdate>>;
+}
+
+impl UpdateSink for mpsc::Sender<AdapterUpdate> {
+    fn send(&self, update: AdapterUpdate) -> Result<(), mpsc::SendError<AdapterUpdate>> {
+        mpsc::Sender::send(self, update)
+    }
+
+    fn send_pull(
+        &self,
+        request: &PullRequest,
+        update: AdapterUpdate,
+    ) -> Result<(), mpsc::SendError<AdapterUpdate>> {
+        request
+            .commit(update, |update| self.send(update))
+            .map(|_| ())
+    }
+}
+
+pub type UpdateSender = Arc<dyn UpdateSink>;
+
 /// The runner takes the selected handles before handing the source to one
 /// worker. A missing handle means unsupported, not temporarily unavailable.
 /// Only the owner runs the source and signals shutdown through `stop`.
@@ -68,7 +100,7 @@ pub trait SourceAdapter: Send {
         None
     }
 
-    fn run(self: Box<Self>, updates: mpsc::Sender<AdapterUpdate>, stop: &AtomicBool);
+    fn run(self: Box<Self>, updates: UpdateSender, stop: &AtomicBool);
 }
 
 /// Measurements travel through the update channel. The requester gets a
@@ -86,14 +118,14 @@ pub enum PullOutcome {
 #[derive(Default)]
 pub(crate) struct PullSeries {
     next: u64,
-    published: Arc<Publications>,
+    published: Arc<Mutex<Publications>>,
     applied: u64,
 }
 
 #[derive(Default)]
 struct Publications {
-    last_request: AtomicU64,
-    count: AtomicU64,
+    last_request: Option<PullId>,
+    count: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +156,7 @@ impl PullSeries {
     }
 
     pub(crate) fn published_by(&self, id: PullId) -> bool {
-        self.published.last_request.load(Ordering::Acquire) == id.0
+        self.published.lock().unwrap().last_request == Some(id)
     }
 
     pub(crate) fn record_delivery(&mut self) {
@@ -132,14 +164,14 @@ impl PullSeries {
     }
 
     pub(crate) fn caught_up(&self) -> bool {
-        self.applied == self.published.count.load(Ordering::Acquire)
+        self.applied == self.published.lock().unwrap().count
     }
 }
 
 /// One asynchronous request. Check cancellation before publishing changes.
 /// Consuming the request on completion prevents a second reply.
 pub struct PullRequest {
-    tracking: Option<(PullObservation, Arc<Publications>)>,
+    tracking: Option<(PullObservation, Arc<Mutex<Publications>>)>,
     cancelled: Arc<AtomicBool>,
     reply: mpsc::Sender<PullOutcome>,
 }
@@ -161,21 +193,40 @@ impl PullRequest {
     /// in its queue, cancelling the reply cannot retract that observation.
     pub fn publish(
         &self,
-        updates: &mpsc::Sender<AdapterUpdate>,
-        mut update: AdapterUpdate,
+        updates: &dyn UpdateSink,
+        update: AdapterUpdate,
     ) -> Result<(), mpsc::SendError<AdapterUpdate>> {
         if self.is_cancelled() {
             return Ok(());
         }
-        if let Some((pull, published)) = &self.tracking {
+        updates.send_pull(self, update)
+    }
+
+    /// The sink has space now. Keep insertion and accounting together so
+    /// cancellation sees either the whole publication or none of it.
+    /// Return false if cancellation won while the sink waited.
+    pub fn commit(
+        &self,
+        mut update: AdapterUpdate,
+        enqueue: impl FnOnce(AdapterUpdate) -> Result<(), mpsc::SendError<AdapterUpdate>>,
+    ) -> Result<bool, mpsc::SendError<AdapterUpdate>> {
+        let publication = self.tracking.as_ref().map(|(pull, published)| {
             update.pull = Some(*pull);
-            updates.send(update)?;
-            published.last_request.store(pull.id.0, Ordering::Release);
-            published.count.fetch_add(1, Ordering::Release);
-            Ok(())
-        } else {
-            updates.send(update)
+            (pull.id, published.lock().unwrap())
+        });
+        if self.is_cancelled() {
+            return Ok(false);
         }
+        enqueue(update)?;
+        if let Some((id, mut published)) = publication {
+            published.last_request = Some(id);
+            published.count += 1;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn cancellation(&self) -> &AtomicBool {
+        &self.cancelled
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -221,7 +272,12 @@ impl ActivityStatus {
 /// Runs for the application's lifetime. Connection recovery and protocol
 /// validation stay inside the adapter; emitted observations are already valid.
 pub(crate) trait ActivityAdapter: Send + Sync {
-    fn run(&self, publish: ActivityPublisher, stop: &AtomicBool);
+    fn run(
+        &self,
+        publish: ActivityPublisher,
+        status_changed: &dyn Fn(ActivityStatus),
+        stop: &AtomicBool,
+    );
     fn status(&self) -> ActivityStatus;
 }
 

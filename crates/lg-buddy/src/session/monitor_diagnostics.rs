@@ -9,9 +9,8 @@ use crate::inhibition::{
     BlankingEvaluation, Inhibition, InhibitionPreferenceEvaluation, InhibitionSectionEvaluation,
     InhibitionStatus,
 };
-use crate::sources::desktop::{ActivityAdapter, ActivityStatus};
+use crate::sources::desktop::ActivityStatus;
 
-use super::activity::{ActivityContributions, ActivitySource};
 use super::inactivity::InactivityEngine;
 
 #[derive(Clone, Default)]
@@ -44,8 +43,7 @@ impl MonitorDiagnostics {
     pub(crate) fn publish(
         &self,
         configured: ScreenBackend,
-        adapters: &[(ActivitySource, Arc<dyn ActivityAdapter>)],
-        contributions: &ActivityContributions,
+        activity: Vec<(&'static str, ActivityStatus, Option<Instant>)>,
         inhibition: Option<&Inhibition>,
         inactivity: &InactivityEngine,
     ) {
@@ -54,16 +52,7 @@ impl MonitorDiagnostics {
             updated: Some(now),
             mode: "running".into(),
             configured: Some(configured),
-            activity: adapters
-                .iter()
-                .map(|(source, adapter)| {
-                    (
-                        source.name(),
-                        adapter.status(),
-                        contributions.latest_activity(*source),
-                    )
-                })
-                .collect(),
+            activity,
             inhibition: inhibition.and_then(Inhibition::diagnostics).cloned(),
             completed_inhibition: inhibition
                 .and_then(Inhibition::completed_diagnostics)

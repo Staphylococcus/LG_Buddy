@@ -49,6 +49,8 @@ enum Deadline {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InactivityEngine {
+    #[cfg(test)]
+    pub(crate) update_count: usize,
     blank_after: Duration,
     started_at: Instant,
     measured_activity: Option<Instant>,
@@ -83,6 +85,8 @@ impl InactivityEngine {
         Self {
             blank_after,
             started_at,
+            #[cfg(test)]
+            update_count: 0,
             measured_activity: None,
             native_available: true,
             needs_pull: false,
@@ -139,6 +143,32 @@ impl InactivityEngine {
                     .unwrap_or(self.started_at)
             }),
         }
+    }
+
+    /// Reconcile one source publication before deciding whether to restore.
+    pub(crate) fn observe_update(
+        &mut self,
+        activity: Option<ActivityEvaluation>,
+        inhibition: Option<bool>,
+        wake: Option<(InactivityObservation, Instant)>,
+    ) -> InactivityDecision {
+        #[cfg(test)]
+        {
+            self.update_count += 1;
+        }
+        if let Some(activity) = activity {
+            self.observe_evaluation(&activity);
+        }
+        if let Some(blocks) = inhibition {
+            self.observe_inhibition(blocks);
+        }
+        wake.map_or(InactivityDecision::NoOp, |(kind, at)| {
+            self.observe_activity(kind, at)
+        })
+    }
+
+    pub(crate) fn cancel_activity_query(&mut self) {
+        self.query_pending = false;
     }
 
     /// The facade can refine or withdraw its estimate. Only accepted wake
@@ -341,8 +371,7 @@ impl InactivityEngine {
         self.observe_time(now, can_blank)
     }
 
-    /// Process the current schedule without an Activity facade. The native
-    /// runner uses this entry point until it adopts `observe_deadline`.
+    /// Process the current schedule without an Activity facade.
     pub fn observe_time(
         &mut self,
         observed_at: Instant,
