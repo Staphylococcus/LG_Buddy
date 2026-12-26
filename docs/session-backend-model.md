@@ -120,6 +120,35 @@ the same path as push. It publishes any changes before completing the request
 once on its reply channel. An unchanged measurement or a failed attempt still
 completes. Cancellation discards obsolete results.
 
+### Activity facade
+
+`session/activity.rs` implements the [Activity facade](https://github.com/Staphylococcus/LG_Buddy/issues/373).
+The runner supplies the selected activity handles and calls `apply` for each
+source update. Each source has one current reading. A fresh measurement can
+move that source's last active time earlier without changing other sources.
+`evaluate(now)` takes the latest time across sources. It uses `now` for
+`Active`, the reported instant for `LastActiveAt`, and no time for `Unknown`
+or an unavailable source. It reports native availability separately. A quiet
+desktop can still observe input. Gamepad input contributes a timestamp but
+cannot establish desktop availability.
+
+`evaluate` and `query` select the same available pull handles in
+`PushWithPull` mode, including those with an unknown reading. A query
+starts one asynchronous batch. `take_query_result` returns the outcomes
+once all participants reply. The runner consumes published updates before
+evaluating the result. The adapter owns failure counting and reports
+`Unknown` when it invalidates a reading. Cancelling or replacing a batch
+signals its adapters and discards its reply channels.
+
+`apply` forwards each wake directly with its source, kind and original
+observation time. The facade keeps no wake queue. A single input watch
+spans available push handles. The first independent input at or after
+the requested instant fulfills the watch. The facade cancels all current
+registrations, including the reporting source's, because that source can
+queue input before the runner replaces the watch.
+Early input and provider events still reach the engine. Explicit cancellation
+leaves ordinary observation streams running.
+
 ## Runtime Contract
 
 Native sources publish activity observations with an `EventSource` and original
