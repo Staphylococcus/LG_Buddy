@@ -5,11 +5,106 @@ pub mod wayland;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    mpsc, Arc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::inhibition::{InhibitionStatus, PullInhibition, PushInhibition};
+use crate::session::activity::{ActivityObservation, PullActivity, PushActivity, WakeEvent};
 use crate::session::SessionObservation;
+
+/// Identity of one observation source, independent of the capabilities in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SourceId {
+    Gnome,
+    Wayland,
+    Gamepad,
+    PowerDevil,
+    KWin,
+}
+
+/// One reconciled observation. Apply all changes before evaluating policy.
+/// Omitted fields leave their contributions unchanged. The source timestamps
+/// the observation, so delivery delays never change its time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterUpdate {
+    pub source: SourceId,
+    pub observed_at: Instant,
+    pub activity: Option<ActivityObservation>,
+    pub inhibition: Option<InhibitionStatus>,
+    pub wake: Option<WakeEvent>,
+}
+
+impl AdapterUpdate {
+    pub fn new(source: SourceId, observed_at: Instant) -> Self {
+        Self {
+            source,
+            observed_at,
+            activity: None,
+            inhibition: None,
+            wake: None,
+        }
+    }
+}
+
+/// The runner takes the selected handles before handing the source to one
+/// worker. A missing handle means unsupported, not temporarily unavailable.
+/// Only the owner runs the source and signals shutdown through `stop`.
+pub trait SourceAdapter: Send {
+    fn id(&self) -> SourceId;
+
+    fn push_activity(&self) -> Option<Arc<dyn PushActivity>> {
+        None
+    }
+    fn pull_activity(&self) -> Option<Arc<dyn PullActivity>> {
+        None
+    }
+    fn push_inhibition(&self) -> Option<Arc<dyn PushInhibition>> {
+        None
+    }
+    fn pull_inhibition(&self) -> Option<Arc<dyn PullInhibition>> {
+        None
+    }
+
+    fn run(self: Box<Self>, updates: mpsc::Sender<AdapterUpdate>, stop: &AtomicBool);
+}
+
+/// Measurements travel through the update channel. The requester gets a
+/// separate completion even when there was no change to publish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullOutcome {
+    Updated,
+    Unchanged,
+    Failed,
+    Cancelled,
+}
+
+/// One asynchronous request. Check cancellation before publishing changes.
+/// Consuming the request on completion prevents a second reply.
+pub struct PullRequest {
+    cancelled: Arc<AtomicBool>,
+    reply: mpsc::Sender<PullOutcome>,
+}
+
+impl PullRequest {
+    pub fn new(cancelled: Arc<AtomicBool>) -> (Self, mpsc::Receiver<PullOutcome>) {
+        let (reply, receiver) = mpsc::channel();
+        (Self { cancelled, reply }, receiver)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn complete(self, outcome: PullOutcome) {
+        let outcome = if self.is_cancelled() {
+            PullOutcome::Cancelled
+        } else {
+            outcome
+        };
+        let _ = self.reply.send(outcome);
+    }
+}
 
 pub(crate) type ActivityPublisher = Arc<dyn Fn(SessionObservation) + Send + Sync>;
 
@@ -52,6 +147,9 @@ fn wait_for_retry(stop: &AtomicBool) {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[cfg(test)]
+mod contract_tests;
 
 #[cfg(test)]
 mod tests {

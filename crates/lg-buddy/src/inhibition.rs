@@ -8,6 +8,18 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Config, ScreenHonorIdleInhibitorsPolicy};
 
+/// Runner-owned sources publish inhibition changes in `AdapterUpdate`.
+/// This handle only reports whether the capability is available.
+pub trait PushInhibition: Send + Sync {
+    fn is_available(&self) -> bool;
+}
+
+/// A fresh check publishes observed changes before completing the request.
+pub trait PullInhibition: Send + Sync {
+    fn is_available(&self) -> bool;
+    fn query(&self, request: crate::sources::desktop::PullRequest);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InhibitionPreferenceDiagnostics {
     pub honoring: ScreenHonorIdleInhibitorsPolicy,

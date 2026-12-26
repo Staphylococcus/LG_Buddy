@@ -1,10 +1,60 @@
 //! Bounded, timestamped observations from application-lifetime activity adapters.
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use crate::sources::desktop::PullRequest;
 
 use super::inactivity::InactivityObservation;
 use super::{SessionEvent, SessionObservation};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityState {
+    Active,
+    LastActiveAt(Instant),
+    /// The source has no valid reading, even if it can still observe input.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservationMode {
+    Push,
+    PushWithPull,
+}
+
+/// A change of mode alone is an observation. Neither state nor mode implies
+/// that independent input occurred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivityObservation {
+    Available {
+        state: ActivityState,
+        mode: ObservationMode,
+    },
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeEvent {
+    IndependentInput,
+    ProviderActive,
+    WakeRequested,
+}
+
+/// Controls for a source that publishes activity through adapter updates.
+/// Continuous input streams need no extra registration for a one-shot request.
+pub trait PushActivity: Send + Sync {
+    fn is_available(&self) -> bool;
+
+    fn set_idle_interval(&self, _interval: Duration) {}
+    fn watch_next_input(&self, _not_before: Instant) {}
+    fn cancel_input_watch(&self) {}
+}
+
+/// Request a fresh measurement through the same reconciliation path as push.
+pub trait PullActivity: Send + Sync {
+    fn is_available(&self) -> bool;
+    fn query(&self, request: PullRequest);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ActivitySource {
