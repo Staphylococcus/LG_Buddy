@@ -3643,3 +3643,6 @@ system_sleep_wake_policy={policy}
         assert!(output.contains("requests screen restore"));
     }
 }
+
+#[cfg(test)]
+mod integration_tests;
