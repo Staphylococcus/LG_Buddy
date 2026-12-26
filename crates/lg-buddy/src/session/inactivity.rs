@@ -160,13 +160,19 @@ impl InactivityEngine {
         }
     }
 
-    /// Apply published changes first. Even a failed or unchanged batch
-    /// advances the sampling schedule without manufacturing activity.
-    pub fn complete_activity_query(&mut self, completed_at: Instant) {
-        if self.query_pending {
-            self.query_pending = false;
-            self.last_query_at = Some(completed_at);
+    /// Apply published updates before completing the batch. Even when a pull
+    /// reports no change, another source can still report ongoing activity.
+    pub fn complete_activity_query(
+        &mut self,
+        completed_at: Instant,
+        evaluate: impl FnOnce(Instant) -> ActivityEvaluation,
+    ) {
+        if !self.query_pending {
+            return;
         }
+        self.query_pending = false;
+        self.last_query_at = Some(completed_at);
+        self.observe_evaluation(&evaluate(completed_at));
     }
 
     fn next_deadline(&self) -> Option<(Instant, Deadline)> {

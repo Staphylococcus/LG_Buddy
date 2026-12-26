@@ -207,10 +207,13 @@ the deadline at 350 s and the next query at 250 s.
 
 The runner reconciles `activity_requests()` with the facade. It supplies
 the configured idle interval, starts one batch when `query_pending` becomes
-true and cancels outstanding work when it clears. It applies published
-observations before calling `complete_activity_query` with the reply time.
-Even an unchanged or failed reply advances the schedule. Only `can_blank()`
-authorizes automatic blanking at expiry.
+true and cancels outstanding work when it clears. After applying published
+observations, the runner calls `complete_activity_query` with the reply time
+and the facade's evaluation function. The engine evaluates all current
+contributions at that instant, even for an unchanged or failed reply.
+This accounts for ongoing push activity without starting another query.
+The engine ignores replies after cancellation. Only `can_blank()` authorizes
+automatic blanking at expiry.
 
 The engine requests independent input from the automatic or DPMS blank
 instant, or from one second after lock. The runner must arrange this watch

@@ -66,7 +66,7 @@ fn ignored_inhibition_uses_the_remaining_time_and_new_input_reschedules_it() {
     let measured = Some(start + 50 * SECOND);
     engine.observe_evaluation(&reading(measured, true));
     assert_eq!(engine.observe_time(sample, || panic!()), NoOp);
-    engine.complete_activity_query(sample);
+    engine.complete_activity_query(sample, |_| reading(measured, true));
     assert_eq!(due(&engine, sample), Some(start + 250 * SECOND));
     engine.observe_evaluation(&reading(measured, false));
     assert_eq!(due(&engine, sample), Some(start + 350 * SECOND));
@@ -75,7 +75,7 @@ fn ignored_inhibition_uses_the_remaining_time_and_new_input_reschedules_it() {
     let input = start + 251 * SECOND;
     engine.observe_activity(UserActivityObserved, input);
     engine.observe_evaluation(&reading(measured, true));
-    engine.complete_activity_query(input);
+    engine.complete_activity_query(input, |_| reading(measured, true));
     assert_eq!(due(&engine, input), Some(input + 150 * SECOND));
     engine.observe_evaluation(&reading(None, false));
     assert_eq!(due(&engine, input), Some(input + 300 * SECOND));
@@ -96,7 +96,7 @@ fn inhibition_and_mode_changes_stop_and_resume_queries_without_moving_activity()
     query(&mut engine, now);
     engine.observe_inhibition(true);
     assert!(!engine.activity_requests().query_pending);
-    engine.complete_activity_query(now + SECOND);
+    engine.complete_activity_query(now + SECOND, |_| panic!("inhibition cancelled the query"));
     let resumed = now + SECOND;
     assert_eq!(due(&engine, resumed), Some(start + 30 * SECOND));
     engine.observe_inhibition(false);
@@ -124,12 +124,15 @@ fn unchanged_and_failed_queries_advance_from_completion_and_respect_both_caps() 
         query(&mut engine, start + timeout / 2);
         // Unchanged and failed requests complete without publishing new readings.
         let mut now = start + Duration::from_millis(reply_ms);
-        engine.complete_activity_query(now);
+        engine.complete_activity_query(now, |at| {
+            assert_eq!(at, now, "evaluate at reply time");
+            reading(Some(start), true)
+        });
         for ms in queries_ms {
             let at = start + Duration::from_millis(ms);
             assert_eq!(due(&engine, now), Some(at));
             query(&mut engine, at);
-            engine.complete_activity_query(at);
+            engine.complete_activity_query(at, |_| reading(Some(start), true));
             now = at;
         }
         let expiry = start + timeout;
@@ -152,7 +155,9 @@ fn invalidation_after_failed_measurements_exposes_the_independent_input_deadline
     query(&mut engine, start + 22 * SECOND);
     // The adapter retains the reading on failure, then publishes Unknown
     // before completing the second attempt. The engine counts no failures.
-    engine.complete_activity_query(start + 22 * SECOND);
+    engine.complete_activity_query(start + 22 * SECOND, |_| {
+        reading(Some(start + 12 * SECOND), true)
+    });
     let second = start + 27 * SECOND;
     assert_eq!(due(&engine, start + 22 * SECOND), Some(second));
     query(&mut engine, second);
@@ -161,7 +166,7 @@ fn invalidation_after_failed_measurements_exposes_the_independent_input_deadline
         engine.observe_time(second, || panic!("still pending")),
         NoOp
     );
-    engine.complete_activity_query(second);
+    engine.complete_activity_query(second, |_| reading(None, true));
     assert_eq!(due(&engine, second), Some(second));
     assert_eq!(engine.observe_time(second, || true), BlankNow);
 }
@@ -207,7 +212,7 @@ fn delayed_dpms_and_input_use_observation_times_and_measurements_never_wake() {
     let completed = input + 7 * SECOND;
     engine.complete_blank(true, completed);
     engine.observe_evaluation(&reading(Some(completed), true));
-    engine.complete_activity_query(completed);
+    engine.complete_activity_query(completed, |_| panic!("DPMS cancelled the query"));
     assert_eq!(
         engine.observe_activity(UserActivityObserved, dpms - SECOND),
         NoOp

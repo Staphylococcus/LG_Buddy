@@ -123,6 +123,53 @@ fn fresh_measurement_refines_only_its_source_while_input_arrives() {
 }
 
 #[test]
+fn unchanged_pulls_preserve_ongoing_activity_from_a_push_source() {
+    use crate::session::inactivity::{InactivityDecision, InactivityEngine};
+
+    let start = Instant::now();
+    let timeout = Duration::from_secs(8);
+    let mut engine = InactivityEngine::new(timeout, start);
+    let gnome = Arc::new(Fake::default());
+    let wayland = Arc::new(Fake::default());
+    let mut activity = Activity::new([(Gnome, gnome.both()), (Wayland, wayland.push())]);
+    for update in [
+        reading(Gnome, start, LastActiveAt(start), PushWithPull),
+        reading(Wayland, start, Active, Push),
+    ] {
+        activity.apply(&update);
+        engine.observe_evaluation(&activity.evaluate(update.observed_at));
+    }
+
+    // Follow the engine's deadlines through the original expiry. Only GNOME
+    // receives queries. Neither source publishes another observation.
+    let mut now = start;
+    let mut queries = Vec::new();
+    while now < start + timeout {
+        let delay = engine.time_until_action(now).unwrap();
+        assert!(!delay.is_zero());
+        now += delay;
+        assert_eq!(
+            engine.observe_deadline(now, || panic!("query directly"), || true),
+            InactivityDecision::NoOp,
+            "Wayland still reports Active at {:?} after queries at {queries:?}",
+            now - start,
+        );
+        assert!(engine.activity_requests().query_pending);
+        activity.query();
+        queries.push(now - start);
+        assert_eq!(activity.take_query_result(), None);
+        gnome.request().complete(PullOutcome::Unchanged);
+        assert_eq!(
+            activity.take_query_result(),
+            Some(BTreeMap::from([(Gnome, PullOutcome::Unchanged)]))
+        );
+        engine.complete_activity_query(now, |at| activity.evaluate(at));
+    }
+    assert_eq!(queries, [timeout / 2, timeout]);
+    assert_eq!(engine.time_until_action(now), Some(timeout / 2));
+}
+
+#[test]
 fn mode_changes_select_pulls_and_only_observations_replace_readings() {
     let at = Instant::now();
     let later = at + Duration::from_secs(3);
