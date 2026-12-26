@@ -433,6 +433,9 @@ impl InhibitionState {
 }
 
 #[cfg(test)]
+mod facade_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{parse_config, ScreenBackend, ScreenIdleBlankPolicy};

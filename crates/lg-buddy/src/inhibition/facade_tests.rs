@@ -1,0 +1,242 @@
+use super::*;
+use crate::config::parse_config;
+use crate::session::inactivity::{InactivityDecision, InactivityEngine};
+use crate::sources::desktop::{AdapterUpdate, PullOutcome, PullRequest, SourceId};
+use InhibitionStatus::{Absent, Clear, Inhibited, Unavailable};
+use SourceId::{Gnome, KWin, PowerDevil};
+
+const SECOND: Duration = Duration::from_secs(1);
+const DELAY: Duration = Duration::from_secs(10);
+
+struct Push;
+
+impl PushInhibition for Push {
+    fn is_available(&self) -> bool {
+        true
+    }
+}
+
+struct Pull(mpsc::Sender<PullRequest>);
+
+impl PullInhibition for Pull {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn query(&self, request: PullRequest) {
+        self.0.send(request).unwrap();
+    }
+}
+
+fn push() -> InhibitionCapabilities {
+    InhibitionCapabilities {
+        push: Some(Arc::new(Push)),
+        pull: None,
+    }
+}
+
+fn pull() -> (InhibitionCapabilities, mpsc::Receiver<PullRequest>) {
+    let (tx, rx) = mpsc::channel();
+    (
+        InhibitionCapabilities {
+            push: None,
+            pull: Some(Arc::new(Pull(tx))),
+        },
+        rx,
+    )
+}
+
+fn config(honor: bool) -> Config {
+    let mut config =
+        parse_config("tv_ip=192.168.1.42\ntv_mac=aa:bb:cc:dd:ee:ff\ninput=HDMI_1\n").unwrap();
+    config.screen_honor_idle_inhibitors = if honor {
+        ScreenHonorIdleInhibitorsPolicy::Enabled
+    } else {
+        ScreenHonorIdleInhibitorsPolicy::Disabled
+    };
+    config
+}
+
+fn update(source: SourceId, at: Instant, status: InhibitionStatus) -> AdapterUpdate {
+    let mut update = AdapterUpdate::new(source, at);
+    update.inhibition = Some(status);
+    update
+}
+
+#[test]
+fn local_reads_keep_the_same_observation_under_either_preference_without_pulling() {
+    let now = Instant::now();
+    for honor in [true, false] {
+        let (power, calls) = pull();
+        let (kwin, other) = pull();
+        let mut gate = Inhibition::from_capabilities(
+            &config(honor),
+            DELAY,
+            [(Gnome, push()), (PowerDevil, power), (KWin, kwin)],
+        );
+        assert!(!gate.blocks_blanking());
+        gate.apply(&update(Gnome, now, Inhibited));
+        gate.apply(&AdapterUpdate::new(Gnome, now + SECOND));
+        for _ in 0..3 {
+            let observed = gate.maintained();
+            assert!(!observed.allowed);
+            assert_eq!(observed.contributions.len(), 1);
+            let diag = &observed.contributions[0].diagnostics;
+            assert_eq!(diag.status, Inhibited);
+            assert_eq!(diag.observed_at, Some(now));
+            assert_eq!(gate.blocks_blanking(), honor);
+        }
+        assert!(calls.try_recv().is_err() && other.try_recv().is_err());
+        if !honor {
+            assert!(gate.can_blank(now + SECOND));
+            assert!(calls.try_recv().is_err() && other.try_recv().is_err());
+            gate.configure(&config(true), DELAY);
+            assert!(gate.blocks_blanking());
+        }
+    }
+}
+
+#[test]
+fn only_a_confirmed_release_delays_the_gate_from_its_observation_time() {
+    let start = Instant::now();
+    let released = start + SECOND;
+    for honor in [true, false] {
+        let mut gate = Inhibition::from_capabilities(&config(honor), DELAY, [(Gnome, push())]);
+        gate.apply(&update(Gnome, start, Inhibited));
+        gate.apply(&update(Gnome, released, Clear));
+        gate.apply(&update(Gnome, released + SECOND, Clear));
+        assert!(!gate.blocks_blanking());
+        assert_eq!(
+            gate.maintained().contributions[0]
+                .diagnostics
+                .last_release_at,
+            Some(released)
+        );
+        let deadline = released + DELAY;
+        assert_eq!(gate.can_blank(deadline - Duration::from_nanos(1)), !honor);
+        assert!(gate.can_blank(deadline));
+    }
+}
+
+#[test]
+fn loss_and_reappearance_leave_the_existing_denied_deadline_intact() {
+    let start = Instant::now();
+    let due = start + DELAY;
+    for loss in [Absent, Unavailable("disconnected".into())] {
+        let mut engine = InactivityEngine::new(DELAY, start);
+        let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(Gnome, push())]);
+        gate.apply(&update(Gnome, start, Inhibited));
+        let before = engine;
+        assert_eq!(
+            engine.observe_time(due, || gate.can_blank(due)),
+            InactivityDecision::NoOp
+        );
+        assert_eq!(engine, before);
+        gate.apply(&update(Gnome, due, loss));
+        assert!(!gate.blocks_blanking());
+        gate.apply(&update(Gnome, due + SECOND, Clear));
+        gate.apply(&update(Gnome, due + SECOND, Clear));
+        let now = due + SECOND;
+        assert_eq!(
+            engine.observe_time(now, || gate.can_blank(now)),
+            InactivityDecision::BlankNow
+        );
+        assert_eq!(gate.diagnostics().unwrap().release_not_before, None);
+    }
+}
+
+#[test]
+fn unchanged_refresh_preserves_the_check_but_push_changes_cancel_it_and_isolate_replies() {
+    let now = Instant::now();
+    let (power, calls) = pull();
+    let mut gate =
+        Inhibition::from_capabilities(&config(true), DELAY, [(Gnome, push()), (PowerDevil, power)]);
+    gate.apply(&update(Gnome, now, Clear));
+    assert!(!gate.can_blank(now));
+    let first = calls.try_recv().unwrap();
+    gate.apply(&update(Gnome, now + SECOND, Clear));
+    assert!(!gate.can_blank(now + SECOND));
+    assert!(!first.is_cancelled());
+    assert!(calls.try_recv().is_err());
+
+    gate.apply(&update(Gnome, now + SECOND, Inhibited));
+    assert!(!gate.can_blank(now + SECOND));
+    assert!(first.is_cancelled());
+    let second = calls.try_recv().unwrap();
+    first.complete(PullOutcome::Unchanged);
+    assert!(!gate.can_blank(now + SECOND));
+    assert!(gate.diagnostics().unwrap().checking);
+    gate.configure(&config(false), DELAY);
+    assert!(second.is_cancelled());
+    assert!(gate.can_blank(now + SECOND));
+    second.complete(PullOutcome::Unchanged);
+    gate.configure(&config(true), DELAY);
+    assert!(!gate.can_blank(now + SECOND));
+    let last = calls.try_recv().unwrap();
+    gate.cancel();
+    assert!(last.is_cancelled());
+}
+
+#[test]
+fn final_gate_waits_for_each_pull_and_uses_the_published_observations_once() {
+    let now = Instant::now();
+    let (power, calls) = pull();
+    let (kwin, other) = pull();
+    let mut gate =
+        Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power), (KWin, kwin)]);
+    assert!(!gate.can_blank(now));
+    let (tx, updates) = mpsc::channel();
+    tx.send(update(PowerDevil, now, Inhibited)).unwrap();
+    calls.try_recv().unwrap().complete(PullOutcome::Updated);
+    other.try_recv().unwrap().complete(PullOutcome::Failed);
+    // Both completions are ready while the runner still has the update queued.
+    assert!(!gate.can_blank(now));
+    gate.apply(&updates.try_recv().unwrap());
+    assert!(!gate.can_blank(now));
+    assert!(!gate.diagnostics().unwrap().pull.as_ref().unwrap().allowed);
+    assert!(
+        !gate.blocks_blanking(),
+        "pull permission only belongs to the final check"
+    );
+    assert!(!gate.can_blank(now));
+    assert!(calls.try_recv().is_err() && other.try_recv().is_err());
+
+    let released = now + SECOND;
+    assert!(!gate.can_blank(released));
+    gate.apply(&update(PowerDevil, released, Clear));
+    calls.try_recv().unwrap().complete(PullOutcome::Updated);
+    assert!(!gate.can_blank(released));
+    assert!(gate.diagnostics().unwrap().checking);
+    other.try_recv().unwrap().complete(PullOutcome::Unchanged);
+    assert!(!gate.can_blank(released));
+    let deadline = released + DELAY;
+    assert_eq!(
+        gate.diagnostics().unwrap().release_not_before,
+        Some(deadline)
+    );
+    assert!(!gate.can_blank(deadline));
+    calls.try_recv().unwrap().complete(PullOutcome::Unchanged);
+    other.try_recv().unwrap().complete(PullOutcome::Failed);
+    assert!(gate.can_blank(deadline));
+    assert!(!gate.can_blank(deadline));
+}
+
+#[test]
+fn failed_pull_drops_denial_and_breaks_release_continuity() {
+    let now = Instant::now();
+    let (power, calls) = pull();
+    let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
+    assert!(!gate.can_blank(now));
+    gate.apply(&update(PowerDevil, now, Inhibited));
+    calls.try_recv().unwrap().complete(PullOutcome::Updated);
+    assert!(!gate.can_blank(now));
+    assert!(!gate.can_blank(now + SECOND));
+    calls.try_recv().unwrap().complete(PullOutcome::Failed);
+    assert!(gate.can_blank(now + SECOND));
+    let recovered = now + SECOND * 2;
+    assert!(!gate.can_blank(recovered));
+    gate.apply(&update(PowerDevil, recovered, Clear));
+    calls.try_recv().unwrap().complete(PullOutcome::Updated);
+    assert!(gate.can_blank(recovered));
+    assert_eq!(gate.diagnostics().unwrap().release_not_before, None);
+}
