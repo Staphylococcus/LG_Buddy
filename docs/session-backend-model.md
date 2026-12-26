@@ -184,6 +184,46 @@ Only a source's transition from `Inhibited` to `Clear` starts the delay,
 using the observation time. Absence, loss and recovery cannot start it.
 The gate leaves the engine's denied deadline intact.
 
+### Inactivity scheduling
+
+[Step 4](https://github.com/Staphylococcus/LG_Buddy/issues/375) adds scheduling
+to `InactivityEngine`. The current runner keeps its existing event path until
+[#376](https://github.com/Staphylococcus/LG_Buddy/issues/376).
+
+The engine takes the Activity evaluation and the Inhibition facade's
+`blocks_blanking()` result separately. A new evaluation replaces the previous
+estimate. Accepted input and eligible provider events retain their original
+times even if a later measurement moves the estimate earlier or removes it.
+The engine uses monitor startup only when it has no activity timestamp.
+A measurement can place the last activity before startup.
+Loss of all native sources suspends automatic blanking and measurements.
+
+`time_until_action` reports the next deadline. At a blanking deadline,
+`observe_deadline` checks all current Activity contributions locally before
+consulting the final gate. Ongoing push activity can keep the screen on
+even when inhibition cancelled a query. When Activity needs pull and maintained
+inhibition allows blanking, the engine requests a measurement halfway
+through the remaining interval. It skips the local evaluation at that point.
+The minimum spacing is one second or a tenth of the timeout, whichever is
+shorter. For a 300 s timeout, a query at 150 s that reports 100 s idle puts
+the deadline at 350 s and the next query at 250 s.
+
+The runner reconciles `activity_requests()` with the facade. It supplies
+the configured idle interval, starts one batch when `query_pending` becomes
+true and cancels outstanding work when it clears. After applying published
+observations, the runner calls `complete_activity_query` with the reply time
+and the facade's evaluation function. The engine evaluates all current
+contributions at that instant, even for an unchanged or failed reply.
+This accounts for ongoing push activity without starting another query.
+The engine ignores replies after cancellation. Only `can_blank()` authorizes
+automatic blanking at expiry.
+
+The engine requests independent input from the automatic or DPMS blank
+instant, or from one second after lock. The runner must arrange this watch
+before dispatching the screen action. Measurements alone cannot restore the
+picture or change the power-off countdown. A successful blank starts that
+countdown at completion.
+
 ## Runtime Contract
 
 Native sources publish activity observations with an `EventSource` and original

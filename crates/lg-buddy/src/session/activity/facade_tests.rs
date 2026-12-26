@@ -57,6 +57,12 @@ impl PushActivity for Fake {
     }
 }
 
+impl crate::inhibition::PushInhibition for Fake {
+    fn is_available(&self) -> bool {
+        PushActivity::is_available(self)
+    }
+}
+
 impl PullActivity for Fake {
     fn is_available(&self) -> bool {
         !self.pull_offline.load(Ordering::Relaxed)
@@ -120,6 +126,139 @@ fn fresh_measurement_refines_only_its_source_while_input_arrives() {
         activity.apply(&reading(other, sample, Unknown, Push));
         assert_eq!(activity.evaluate(sample).latest_activity, Some(measured));
     }
+}
+
+#[test]
+fn unchanged_pulls_preserve_ongoing_activity_from_a_push_source() {
+    use crate::session::inactivity::{InactivityDecision, InactivityEngine};
+
+    let start = Instant::now();
+    let timeout = Duration::from_secs(8);
+    let mut engine = InactivityEngine::new(timeout, start);
+    let gnome = Arc::new(Fake::default());
+    let wayland = Arc::new(Fake::default());
+    let mut activity = Activity::new([(Gnome, gnome.both()), (Wayland, wayland.push())]);
+    for update in [
+        reading(Gnome, start, LastActiveAt(start), PushWithPull),
+        reading(Wayland, start, Active, Push),
+    ] {
+        activity.apply(&update);
+        engine.observe_evaluation(&activity.evaluate(update.observed_at));
+    }
+
+    // Follow the engine's deadlines through the original expiry. Only GNOME
+    // receives queries. Neither source publishes another observation.
+    let mut now = start;
+    let mut queries = Vec::new();
+    while now < start + timeout {
+        let delay = engine.time_until_action(now).unwrap();
+        assert!(!delay.is_zero());
+        now += delay;
+        assert_eq!(
+            engine.observe_deadline(now, || panic!("query directly"), || true),
+            InactivityDecision::NoOp,
+            "Wayland still reports Active at {:?} after queries at {queries:?}",
+            now - start,
+        );
+        assert!(engine.activity_requests().query_pending);
+        activity.query();
+        queries.push(now - start);
+        assert_eq!(activity.take_query_result(), None);
+        gnome.request().complete(PullOutcome::Unchanged);
+        assert_eq!(
+            activity.take_query_result(),
+            Some(BTreeMap::from([(Gnome, PullOutcome::Unchanged)]))
+        );
+        engine.complete_activity_query(now, |at| activity.evaluate(at));
+    }
+    assert_eq!(queries, [timeout / 2, timeout]);
+    assert_eq!(engine.time_until_action(now), Some(timeout / 2));
+}
+
+#[test]
+fn inhibition_loss_after_query_cancellation_preserves_ongoing_push_activity() {
+    use crate::config::parse_config;
+    use crate::inhibition::{
+        Inhibition, InhibitionCapabilities,
+        InhibitionStatus::{Inhibited, Unavailable},
+    };
+    use crate::session::inactivity::{InactivityDecision::NoOp, InactivityEngine};
+
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let timeout = Duration::from_secs(10);
+    let mut engine = InactivityEngine::new(timeout, start);
+    let gnome = Arc::new(Fake::default());
+    let wayland = Arc::new(Fake::default());
+    let mut activity = Activity::new([(Gnome, gnome.both()), (Wayland, wayland.push())]);
+    let config = parse_config(
+        "tv_ip=192.168.1.42\ntv_mac=aa:bb:cc:dd:ee:ff\ninput=HDMI_1\n\
+         screen_honor_idle_inhibitors=enabled\n",
+    )
+    .unwrap();
+    let handles = InhibitionCapabilities {
+        push: Some(gnome.clone()),
+        pull: None,
+    };
+    let mut gate = Inhibition::from_capabilities(&config, timeout, [(Gnome, handles)]);
+    let mut inhibition = |engine: &mut InactivityEngine, ms, status| {
+        let mut update = AdapterUpdate::new(Gnome, at(ms));
+        update.inhibition = Some(status);
+        gate.apply(&update);
+        engine.observe_inhibition(gate.blocks_blanking());
+    };
+
+    activity.apply(&reading(Gnome, start, LastActiveAt(start), PushWithPull));
+    activity.apply(&reading(Wayland, start, Active, Push));
+    engine.observe_evaluation(&activity.evaluate(start));
+    inhibition(&mut engine, 0, Inhibited);
+    assert_eq!(engine.time_until_action(start), Some(timeout));
+
+    // SessionManager disappears while activity observation remains available.
+    let loss = || Unavailable("SessionManager disconnected".into());
+    inhibition(&mut engine, 9_500, loss());
+    assert_eq!(
+        engine.observe_deadline(
+            at(9_500),
+            || panic!("query directly"),
+            || panic!("early gate")
+        ),
+        NoOp
+    );
+    assert!(engine.activity_requests().query_pending);
+    activity.query();
+    let request = gnome.request();
+    assert!(!request.is_cancelled());
+
+    inhibition(&mut engine, 9_600, Inhibited);
+    assert!(!engine.activity_requests().query_pending);
+    activity.cancel_query();
+    assert!(request.is_cancelled());
+    request.complete(PullOutcome::Cancelled);
+    assert_eq!(activity.take_query_result(), None);
+
+    // The rate cap leaves no time for another query before expiry.
+    inhibition(&mut engine, 9_700, loss());
+    assert!(!gate.blocks_blanking());
+    assert_eq!(
+        engine.time_until_action(at(9_700)),
+        Some(Duration::from_millis(300))
+    );
+    let expiry = start + timeout;
+    assert_eq!(
+        engine.observe_deadline(
+            expiry,
+            || activity.evaluate(expiry),
+            || gate.can_blank(expiry)
+        ),
+        NoOp
+    );
+    assert!(
+        gate.diagnostics().is_none(),
+        "ongoing activity precedes the final gate"
+    );
+    assert!(!engine.activity_requests().query_pending);
+    assert_eq!(engine.time_until_action(expiry), Some(timeout / 2));
 }
 
 #[test]
