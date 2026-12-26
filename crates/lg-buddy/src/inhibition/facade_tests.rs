@@ -222,6 +222,64 @@ fn final_gate_waits_for_each_pull_and_uses_the_published_observations_once() {
 }
 
 #[test]
+fn queued_clear_from_replaced_pull_cannot_satisfy_the_new_check() {
+    let now = Instant::now();
+    let (power, calls) = pull();
+    let mut gate =
+        Inhibition::from_capabilities(&config(true), DELAY, [(Gnome, push()), (PowerDevil, power)]);
+    let (tx, updates) = mpsc::channel();
+    assert!(!gate.can_blank(now));
+    let first = calls.try_recv().unwrap();
+    tx.send(update(Gnome, now, Absent)).unwrap();
+    tx.send(update(PowerDevil, now, Clear)).unwrap();
+    first.complete(PullOutcome::Updated);
+
+    // The GNOME change invalidates the first attempt before its clear reaches the gate.
+    gate.apply(&updates.try_recv().unwrap());
+    assert!(!gate.can_blank(now));
+    let replacement = calls.try_recv().unwrap();
+    gate.apply(&updates.try_recv().unwrap());
+    tx.send(update(PowerDevil, now, Inhibited)).unwrap();
+    replacement.complete(PullOutcome::Updated);
+    assert!(
+        !gate.can_blank(now),
+        "the replacement observation is still queued"
+    );
+    assert!(gate.diagnostics().unwrap().checking);
+
+    gate.apply(&updates.try_recv().unwrap());
+    assert!(!gate.can_blank(now));
+    assert!(!gate.diagnostics().unwrap().pull.as_ref().unwrap().allowed);
+}
+
+#[test]
+fn cancelling_an_in_flight_pull_breaks_continuity_before_clear_recovery() {
+    let now = Instant::now();
+    let (power, calls) = pull();
+    let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
+    assert!(!gate.can_blank(now));
+    gate.apply(&update(PowerDevil, now, Inhibited));
+    calls.try_recv().unwrap().complete(PullOutcome::Updated);
+    assert!(!gate.can_blank(now));
+
+    assert!(!gate.can_blank(now + SECOND));
+    let interrupted = calls.try_recv().unwrap();
+    gate.cancel();
+    assert!(interrupted.is_cancelled());
+    interrupted.complete(PullOutcome::Unchanged);
+
+    let recovered = now + SECOND * 2;
+    assert!(!gate.can_blank(recovered));
+    gate.apply(&update(PowerDevil, recovered, Clear));
+    calls.try_recv().unwrap().complete(PullOutcome::Updated);
+    assert!(
+        gate.can_blank(recovered),
+        "recovery must not start a release delay"
+    );
+    assert_eq!(gate.diagnostics().unwrap().release_not_before, None);
+}
+
+#[test]
 fn failure_is_neutral_cancellation_has_no_verdict_and_both_break_continuity() {
     let now = Instant::now();
     for (outcome, allowed) in [(PullOutcome::Failed, true), (PullOutcome::Cancelled, false)] {
