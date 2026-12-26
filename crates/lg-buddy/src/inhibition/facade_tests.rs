@@ -222,21 +222,26 @@ fn final_gate_waits_for_each_pull_and_uses_the_published_observations_once() {
 }
 
 #[test]
-fn failed_pull_drops_denial_and_breaks_release_continuity() {
+fn failure_is_neutral_cancellation_has_no_verdict_and_both_break_continuity() {
     let now = Instant::now();
-    let (power, calls) = pull();
-    let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
-    assert!(!gate.can_blank(now));
-    gate.apply(&update(PowerDevil, now, Inhibited));
-    calls.try_recv().unwrap().complete(PullOutcome::Updated);
-    assert!(!gate.can_blank(now));
-    assert!(!gate.can_blank(now + SECOND));
-    calls.try_recv().unwrap().complete(PullOutcome::Failed);
-    assert!(gate.can_blank(now + SECOND));
-    let recovered = now + SECOND * 2;
-    assert!(!gate.can_blank(recovered));
-    gate.apply(&update(PowerDevil, recovered, Clear));
-    calls.try_recv().unwrap().complete(PullOutcome::Updated);
-    assert!(gate.can_blank(recovered));
-    assert_eq!(gate.diagnostics().unwrap().release_not_before, None);
+    for (outcome, allowed) in [(PullOutcome::Failed, true), (PullOutcome::Cancelled, false)] {
+        let (power, calls) = pull();
+        let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
+        assert!(!gate.can_blank(now));
+        gate.apply(&update(PowerDevil, now, Inhibited));
+        calls.try_recv().unwrap().complete(PullOutcome::Updated);
+        assert!(!gate.can_blank(now));
+
+        assert!(!gate.can_blank(now + SECOND));
+        calls.try_recv().unwrap().complete(outcome);
+        assert_eq!(gate.can_blank(now + SECOND), allowed);
+        assert_eq!(gate.diagnostics().unwrap().pull.is_some(), allowed);
+
+        let recovered = now + SECOND * 2;
+        assert!(!gate.can_blank(recovered));
+        gate.apply(&update(PowerDevil, recovered, Clear));
+        calls.try_recv().unwrap().complete(PullOutcome::Updated);
+        assert!(gate.can_blank(recovered));
+        assert_eq!(gate.diagnostics().unwrap().release_not_before, None);
+    }
 }
