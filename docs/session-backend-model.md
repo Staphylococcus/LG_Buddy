@@ -149,6 +149,41 @@ queue input before the runner replaces the watch.
 Early input and provider events still reach the engine. Explicit cancellation
 leaves ordinary observation streams running.
 
+### Inhibition facade
+
+`Inhibition::from_capabilities` accepts the runner's inhibition handles
+for [#374](https://github.com/Staphylococcus/LG_Buddy/issues/374). The runner
+owns source startup and shutdown. It calls `apply` even when the user
+bypasses inhibition. `maintained()` reports the observed push contributions.
+`blocks_blanking()` applies the honoring preference to those contributions
+for activity scheduling. Neither read starts a PowerDevil or KWin query.
+
+At the automatic blanking deadline, `can_blank(now)` checks the preference,
+push state, fresh pull results and release delay. A changed push status
+cancels a pending check. An unchanged refresh preserves it. The facade
+compares unavailability reasons using the same 512-character limit it
+uses for diagnostics.
+
+Inhibition adapters use `request.publish` for each observation before
+completing a pull. One pull can report both owner loss and a new owner's
+inhibition. The facade tracks how many updates each source has published
+and how many the runner has delivered, including across pull replacement.
+The request number links each reading to its pull. Only the first reading
+can follow an interruption between requests. The runner applies later
+readings in publication order, so a single pull can also establish a
+confirmed release.
+
+When honoring inhibition, the gate waits for the runner to apply all
+published readings before returning a verdict, even if a replacement
+check fails or the handle becomes unavailable. Failure removes the source's
+denial for that check and preserves any earlier release deadline. Cancellation
+discards the verdict. If it interrupts a measurement, the next clear
+reading counts as recovery.
+
+Only a source's transition from `Inhibited` to `Clear` starts the delay,
+using the observation time. Absence, loss and recovery cannot start it.
+The gate leaves the engine's denied deadline intact.
+
 ## Runtime Contract
 
 Native sources publish activity observations with an `EventSource` and original

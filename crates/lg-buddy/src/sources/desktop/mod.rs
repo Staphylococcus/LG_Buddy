@@ -4,7 +4,7 @@ pub mod powerdevil;
 pub mod wayland;
 
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc, Arc,
 };
 use std::time::{Duration, Instant};
@@ -33,6 +33,7 @@ pub struct AdapterUpdate {
     pub activity: Option<ActivityObservation>,
     pub inhibition: Option<InhibitionStatus>,
     pub wake: Option<WakeEvent>,
+    pub(crate) pull: Option<PullObservation>,
 }
 
 impl AdapterUpdate {
@@ -43,6 +44,7 @@ impl AdapterUpdate {
             activity: None,
             inhibition: None,
             wake: None,
+            pull: None,
         }
     }
 }
@@ -79,9 +81,65 @@ pub enum PullOutcome {
     Cancelled,
 }
 
+/// A source serializes its observations on the runner's FIFO. A single
+/// request can publish several updates before its one completion.
+#[derive(Default)]
+pub(crate) struct PullSeries {
+    next: u64,
+    published: Arc<Publications>,
+    applied: u64,
+}
+
+#[derive(Default)]
+struct Publications {
+    last_request: AtomicU64,
+    count: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PullId(u64);
+
+/// Keep the relationship to the preceding reading with the observation.
+/// Later requests can complete before the runner delivers this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PullObservation {
+    pub id: PullId,
+    pub continuous: bool,
+}
+
+impl PullSeries {
+    pub(crate) fn request(
+        &mut self,
+        cancelled: Arc<AtomicBool>,
+        continuous: bool,
+    ) -> (PullId, PullRequest, mpsc::Receiver<PullOutcome>) {
+        self.next += 1;
+        let (mut request, reply) = PullRequest::new(cancelled);
+        let id = PullId(self.next);
+        request.tracking = Some((
+            PullObservation { id, continuous },
+            Arc::clone(&self.published),
+        ));
+        (id, request, reply)
+    }
+
+    pub(crate) fn published_by(&self, id: PullId) -> bool {
+        self.published.last_request.load(Ordering::Acquire) == id.0
+    }
+
+    pub(crate) fn record_delivery(&mut self) {
+        self.applied += 1;
+    }
+
+    pub(crate) fn caught_up(&self) -> bool {
+        self.applied == self.published.count.load(Ordering::Acquire)
+    }
+}
+
 /// One asynchronous request. Check cancellation before publishing changes.
 /// Consuming the request on completion prevents a second reply.
 pub struct PullRequest {
+    tracking: Option<(PullObservation, Arc<Publications>)>,
     cancelled: Arc<AtomicBool>,
     reply: mpsc::Sender<PullOutcome>,
 }
@@ -89,7 +147,35 @@ pub struct PullRequest {
 impl PullRequest {
     pub fn new(cancelled: Arc<AtomicBool>) -> (Self, mpsc::Receiver<PullOutcome>) {
         let (reply, receiver) = mpsc::channel();
-        (Self { cancelled, reply }, receiver)
+        (
+            Self {
+                tracking: None,
+                cancelled,
+                reply,
+            },
+            receiver,
+        )
+    }
+
+    /// Skip late answers after cancellation. Once the runner has the update
+    /// in its queue, cancelling the reply cannot retract that observation.
+    pub fn publish(
+        &self,
+        updates: &mpsc::Sender<AdapterUpdate>,
+        mut update: AdapterUpdate,
+    ) -> Result<(), mpsc::SendError<AdapterUpdate>> {
+        if self.is_cancelled() {
+            return Ok(());
+        }
+        if let Some((pull, published)) = &self.tracking {
+            update.pull = Some(*pull);
+            updates.send(update)?;
+            published.last_request.store(pull.id.0, Ordering::Release);
+            published.count.fetch_add(1, Ordering::Release);
+            Ok(())
+        } else {
+            updates.send(update)
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
