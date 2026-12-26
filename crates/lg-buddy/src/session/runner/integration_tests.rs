@@ -792,3 +792,106 @@ fn first_observation_is_delivered_without_registration_or_readiness() {
         EventSource::DesktopSession
     );
 }
+
+fn cancel_while_publishing(
+    f: &mut Fixture,
+    now: u64,
+    interrupted: PullRequest,
+    late: AdapterUpdate,
+) {
+    // The trailing wake leaves all 64 ordinary slots occupied when the runner
+    // dequeues EligibilityChanged. It must cancel the query before freeing space.
+    f.runner
+        .sender
+        .send(RunnerMessage::EligibilityChanged)
+        .unwrap();
+    for i in 1..native::QUEUE_SIZE {
+        f.runner
+            .sender
+            .send(RunnerMessage::Diagnostic(format!("busy {i}")))
+            .unwrap();
+    }
+    let mut provider = AdapterUpdate::new(SourceId::Gnome, f.at(now));
+    provider.wake = Some(WakeEvent::WakeRequested);
+    f.updates.send(provider).unwrap();
+    let observed = f.runner.sender.observe_space_wait();
+    let updates = f.updates.clone();
+    thread::scope(|s| {
+        s.spawn(move || {
+            interrupted.publish(updates.as_ref(), late).unwrap();
+            assert!(interrupted.is_cancelled());
+            interrupted.complete(PullOutcome::Updated);
+        });
+        let waiting = observed.recv_timeout(Duration::from_secs(5));
+        f.flush(now);
+        waiting.expect("publisher entered the full queue wait");
+    });
+}
+
+#[test]
+fn cancel_during_queue_wait_discards_late_activity() {
+    let mut f = Fixture::new(ScreenBackend::Gnome);
+    f.updates
+        .send(reading(f.start, ObservationMode::PushWithPull))
+        .unwrap();
+    f.flush(5);
+    let interrupted = f.probes[0].query.lock().unwrap().take().unwrap();
+    let late = reading(f.at(4), ObservationMode::Push);
+    cancel_while_publishing(&mut f, 5, interrupted, late);
+    f.flush(5);
+    assert_eq!(
+        f.runner.activity.evaluate(f.at(5)).latest_activity,
+        Some(f.start)
+    );
+}
+
+#[test]
+fn cancel_during_queue_wait_discards_clear_before_inhibition_reconciliation() {
+    let mut f = Fixture::with_sources(
+        ScreenBackend::Auto,
+        &[SourceId::Gnome, SourceId::Wayland, SourceId::KWin],
+    );
+    // Restore while locked so the trailing provider wake cannot reset idle time.
+    f.runner
+        .sender
+        .send(RunnerMessage::SessionEvent {
+            event: SessionEvent::Lock,
+            source: EventSource::LinuxLogind,
+            observed_at: f.start,
+        })
+        .unwrap();
+    f.flush(0);
+    f.updates.send(input(SourceId::Wayland, f.at(1))).unwrap();
+    f.flush(1);
+    assert_eq!(f.dispatcher.executor.on.len(), 1);
+    f.flush(11);
+    let first = f.probes[2].query.lock().unwrap().take().unwrap();
+    let mut inhibited = AdapterUpdate::new(SourceId::KWin, f.at(11));
+    inhibited.inhibition = Some(InhibitionStatus::Inhibited);
+    first.publish(f.updates.as_ref(), inhibited).unwrap();
+    first.complete(PullOutcome::Updated);
+    f.flush(11);
+    f.flush(12);
+    let interrupted = f.probes[2].query.lock().unwrap().take().unwrap();
+
+    let mut clear = AdapterUpdate::new(SourceId::KWin, f.at(12));
+    clear.inhibition = Some(InhibitionStatus::Clear);
+    cancel_while_publishing(&mut f, 12, interrupted, clear.clone());
+
+    // Only the replacement check's Clear counts. Recovery after cancellation
+    // must not start a new release delay.
+    let fresh = f.probes[2].query.lock().unwrap().take().unwrap();
+    fresh.publish(f.updates.as_ref(), clear).unwrap();
+    fresh.complete(PullOutcome::Updated);
+    f.flush(12);
+    let verdict = f
+        .runner
+        .inhibition
+        .as_ref()
+        .unwrap()
+        .completed_diagnostics()
+        .unwrap();
+    assert_eq!(verdict.release_not_before, None);
+    assert!(verdict.can_blank);
+    assert_eq!(f.dispatcher.executor.off.len(), 2);
+}

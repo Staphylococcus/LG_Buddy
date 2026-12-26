@@ -4,9 +4,9 @@ use crate::session::activity::{
     Activity, ActivityCapabilities, ActivityObservation, WakeObservation,
 };
 use crate::session::inactivity::ActivityRequests;
-use crate::sources::desktop::UpdateSink;
+use crate::sources::desktop::{PullRequest, UpdateSink};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 pub(super) const QUEUE_SIZE: usize = 64;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -41,6 +41,8 @@ struct RunnerQueue {
     messages: Mutex<Option<VecDeque<RunnerMessage>>>,
     ready: Condvar,
     space: Condvar,
+    #[cfg(test)]
+    waiting_for_space: std::sync::OnceLock<mpsc::Sender<()>>,
 }
 
 #[derive(Clone)]
@@ -53,15 +55,20 @@ impl RunnerSender {
             messages: Mutex::new(Some(VecDeque::with_capacity(QUEUE_SIZE + 1))),
             ready: Condvar::new(),
             space: Condvar::new(),
+            #[cfg(test)]
+            waiting_for_space: Default::default(),
         });
         (Self(queue.clone()), RunnerReceiver(queue))
     }
 
-    pub(super) fn send(
-        &self,
-        message: RunnerMessage,
-    ) -> Result<(), mpsc::SendError<RunnerMessage>> {
-        let wake = matches!(&message, RunnerMessage::Update(update) if ActivityContributions::can_coalesce(update));
+    #[cfg(test)]
+    pub(super) fn observe_space_wait(&self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        self.0.waiting_for_space.set(tx).unwrap();
+        rx
+    }
+
+    fn lock_queue(&self, wake: bool) -> MutexGuard<'_, Option<VecDeque<RunnerMessage>>> {
         let mut state = self.0.messages.lock().expect("runner queue");
         if !wake {
             // Waiting for ordinary capacity releases the lock, so even a
@@ -70,12 +77,28 @@ impl RunnerSender {
                 .0
                 .space
                 .wait_while(state, |queue| {
-                    queue
+                    let full = queue
                         .as_ref()
-                        .is_some_and(|messages| messages.len() >= QUEUE_SIZE)
+                        .is_some_and(|messages| messages.len() >= QUEUE_SIZE);
+                    #[cfg(test)]
+                    if full {
+                        if let Some(waiting) = self.0.waiting_for_space.get() {
+                            let _ = waiting.send(());
+                        }
+                    }
+                    full
                 })
                 .expect("runner queue");
         }
+        state
+    }
+
+    pub(super) fn send(
+        &self,
+        message: RunnerMessage,
+    ) -> Result<(), mpsc::SendError<RunnerMessage>> {
+        let wake = matches!(&message, RunnerMessage::Update(update) if ActivityContributions::can_coalesce(update));
+        let mut state = self.lock_queue(wake);
         let Some(queue) = state.as_mut() else {
             return Err(mpsc::SendError(message));
         };
@@ -135,6 +158,27 @@ impl UpdateSink for RunnerSender {
             };
             mpsc::SendError(update)
         })
+    }
+
+    fn send_pull(
+        &self,
+        request: &PullRequest,
+        update: AdapterUpdate,
+    ) -> Result<(), mpsc::SendError<AdapterUpdate>> {
+        let mut state = self.lock_queue(false);
+        let Some(queue) = state.as_mut() else {
+            return Err(mpsc::SendError(update));
+        };
+        if request.commit(update, |update| {
+            queue.push_back(RunnerMessage::Update(update));
+            Ok(())
+        })? {
+            self.0.ready.notify_one();
+        } else {
+            // Cancellation left the slot free for another waiting producer.
+            self.0.space.notify_one();
+        }
+        Ok(())
     }
 }
 

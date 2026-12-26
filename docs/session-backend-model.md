@@ -232,8 +232,10 @@ power-off countdown. The countdown starts when blanking succeeds.
 
 The runner uses one bounded channel for adapter updates, logind events,
 DPMS and diagnostics. Sources publish directly into that queue before
-completing a query. The runner drains queued updates before evaluating
-a reply or acting on a deadline. It attributes gamepad input to
+completing a query. If the runner cancels a query while its publisher waits
+for space, the queue discards that reply. The runner still applies every
+observation that entered the queue before cancellation. It drains the queue
+before evaluating a reply or acting on a deadline. It attributes gamepad input to
 `AuxiliaryInput` and native desktop wakes to `DesktopSession`.
 
 In automatic operation the runner starts GNOME/Mutter and

@@ -5,8 +5,8 @@ pub(crate) mod runtime;
 pub mod wayland;
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 
@@ -54,11 +54,28 @@ impl AdapterUpdate {
 /// follow publication, including when the bounded runner queue is full.
 pub trait UpdateSink: Send + Sync {
     fn send(&self, update: AdapterUpdate) -> Result<(), mpsc::SendError<AdapterUpdate>>;
+
+    /// Wait for capacity before calling PullRequest::commit.
+    fn send_pull(
+        &self,
+        request: &PullRequest,
+        update: AdapterUpdate,
+    ) -> Result<(), mpsc::SendError<AdapterUpdate>>;
 }
 
 impl UpdateSink for mpsc::Sender<AdapterUpdate> {
     fn send(&self, update: AdapterUpdate) -> Result<(), mpsc::SendError<AdapterUpdate>> {
         mpsc::Sender::send(self, update)
+    }
+
+    fn send_pull(
+        &self,
+        request: &PullRequest,
+        update: AdapterUpdate,
+    ) -> Result<(), mpsc::SendError<AdapterUpdate>> {
+        request
+            .commit(update, |update| self.send(update))
+            .map(|_| ())
     }
 }
 
@@ -101,14 +118,14 @@ pub enum PullOutcome {
 #[derive(Default)]
 pub(crate) struct PullSeries {
     next: u64,
-    published: Arc<Publications>,
+    published: Arc<Mutex<Publications>>,
     applied: u64,
 }
 
 #[derive(Default)]
 struct Publications {
-    last_request: AtomicU64,
-    count: AtomicU64,
+    last_request: Option<PullId>,
+    count: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +156,7 @@ impl PullSeries {
     }
 
     pub(crate) fn published_by(&self, id: PullId) -> bool {
-        self.published.last_request.load(Ordering::Acquire) == id.0
+        self.published.lock().unwrap().last_request == Some(id)
     }
 
     pub(crate) fn record_delivery(&mut self) {
@@ -147,14 +164,14 @@ impl PullSeries {
     }
 
     pub(crate) fn caught_up(&self) -> bool {
-        self.applied == self.published.count.load(Ordering::Acquire)
+        self.applied == self.published.lock().unwrap().count
     }
 }
 
 /// One asynchronous request. Check cancellation before publishing changes.
 /// Consuming the request on completion prevents a second reply.
 pub struct PullRequest {
-    tracking: Option<(PullObservation, Arc<Publications>)>,
+    tracking: Option<(PullObservation, Arc<Mutex<Publications>>)>,
     cancelled: Arc<AtomicBool>,
     reply: mpsc::Sender<PullOutcome>,
 }
@@ -177,20 +194,35 @@ impl PullRequest {
     pub fn publish(
         &self,
         updates: &dyn UpdateSink,
-        mut update: AdapterUpdate,
+        update: AdapterUpdate,
     ) -> Result<(), mpsc::SendError<AdapterUpdate>> {
         if self.is_cancelled() {
             return Ok(());
         }
-        if let Some((pull, published)) = &self.tracking {
+        updates.send_pull(self, update)
+    }
+
+    /// The sink has space now. Keep insertion and accounting together so
+    /// cancellation sees either the whole publication or none of it.
+    /// Return false if cancellation won while the sink waited.
+    pub fn commit(
+        &self,
+        mut update: AdapterUpdate,
+        enqueue: impl FnOnce(AdapterUpdate) -> Result<(), mpsc::SendError<AdapterUpdate>>,
+    ) -> Result<bool, mpsc::SendError<AdapterUpdate>> {
+        let publication = self.tracking.as_ref().map(|(pull, published)| {
             update.pull = Some(*pull);
-            updates.send(update)?;
-            published.last_request.store(pull.id.0, Ordering::Release);
-            published.count.fetch_add(1, Ordering::Release);
-            Ok(())
-        } else {
-            updates.send(update)
+            (pull.id, published.lock().unwrap())
+        });
+        if self.is_cancelled() {
+            return Ok(false);
         }
+        enqueue(update)?;
+        if let Some((id, mut published)) = publication {
+            published.last_request = Some(id);
+            published.count += 1;
+        }
+        Ok(true)
     }
 
     pub(crate) fn cancellation(&self) -> &AtomicBool {
