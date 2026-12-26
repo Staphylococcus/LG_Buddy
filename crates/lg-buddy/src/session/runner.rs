@@ -50,7 +50,7 @@ use crate::state::{ScreenOwnershipMarker, StateScope};
 use crate::RunError;
 
 mod native;
-use native::NativeRunner;
+use native::{NativeRunner, RunnerSender};
 
 const GAMEPAD_ACTIVITY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const GAMEPAD_ACTIVITY_REFRESH_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -1313,9 +1313,8 @@ fn run_gamepad_activity_process(updates: UpdateSender, sender: RunnerSender, sto
     }
 }
 
-type RunnerSender = mpsc::SyncSender<RunnerMessage>;
-
 enum RunnerMessage {
+    DesktopWakes(Arc<native::WakeBatch>),
     Update(AdapterUpdate),
     EligibilityChanged,
     SystemBlank {
@@ -2203,7 +2202,7 @@ system_sleep_wake_policy={policy}
 
     #[test]
     fn unavailable_logind_lock_monitor_reports_diagnostic_without_exiting_native_monitor() {
-        let (sender, receiver) = mpsc::sync_channel(64);
+        let (sender, receiver) = super::RunnerSender::channel();
 
         report_logind_lock_monitor_error(&sender, LogindSessionError::NoCurrentGraphicalSession);
 
@@ -2375,7 +2374,7 @@ system_sleep_wake_policy={policy}
 
     #[test]
     fn gamepad_device_event_error_emits_diagnostic_and_disables_monitor() {
-        let (sender, receiver) = mpsc::sync_channel(64);
+        let (sender, receiver) = super::RunnerSender::channel();
         let mut diagnostics = GamepadDiagnosticEmitter::default();
         let mut monitor = Some(FakeGamepadDeviceEventMonitor {
             result: Some(Err(io::Error::other("boom"))),
@@ -2397,7 +2396,7 @@ system_sleep_wake_policy={policy}
 
     #[test]
     fn gamepad_device_event_error_stops_when_diagnostic_receiver_is_disconnected() {
-        let (sender, receiver) = mpsc::sync_channel(64);
+        let (sender, receiver) = super::RunnerSender::channel();
         drop(receiver);
         let mut diagnostics = GamepadDiagnosticEmitter::default();
         let mut monitor = Some(FakeGamepadDeviceEventMonitor {

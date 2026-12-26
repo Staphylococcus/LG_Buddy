@@ -222,9 +222,11 @@ automatic blanking at expiry.
 
 The engine requests independent input from the automatic or DPMS blank
 instant, or from one second after lock. The runner must arrange this watch
-before dispatching the screen action. Measurements alone cannot restore the
-picture or change the power-off countdown. A successful blank starts that
-countdown at completion.
+before dispatching the screen action. When the ownership marker indicates
+a pending restore at startup, the runner requests input from the start
+instant. Activity keeps that request for sources that become available
+later. Measurements alone cannot restore the picture or change the
+power-off countdown. The countdown starts when blanking succeeds.
 
 ## Runtime Contract
 
@@ -241,11 +243,12 @@ Explicit `gnome` and `wayland` configurations restrict activity to that source.
 The compatibility `detect-backend` presentation remains until #218; its single
 reported value does not select the automatic runtime's source set.
 
-The runner coalesces consecutive desktop wakes by source and kind in
-`ActivityContributions`. Newer observations replace pending observations
-of the same kind. It drains these wakes in timestamp order before handling
-a combined update, availability change, lock, DPMS or other message. It
-keeps combined updates and pull publications intact. The inactivity engine
+The runner groups consecutive desktop wakes in one queue slot. Each
+publisher keeps the newest timestamp per source and kind in that batch.
+Further wakes in the burst need no extra slots while the runner waits for the TV.
+The runner takes the batch and processes it in timestamp order. A combined
+update, pull publication, availability change, lock, DPMS event or other
+message ends the batch and keeps its place in the queue. The inactivity engine
 decides how each observation affects policy. Overlapping reports do not
 extend a deadline beyond their observation times or repeat a restore.
 The engine retains valid input history across connection failures.
@@ -294,7 +297,9 @@ request. A new check replaces cancelled work even while an earlier D-Bus
 call finishes. Each attempt has its own cancellation flag and each source
 has its own reply channel. Input, activity availability changes,
 logind sleep/resume or owner changes, configuration changes and shutdown discard
-affected pending checks. The logind observer supplies cancellation separately
+affected pending checks. When a desktop retries a connection and reports
+the same failure, the runner preserves the current check, retry deadline
+and release history. The logind observer supplies cancellation separately
 from activity and never duplicates the lifecycle service's TV actions.
 
 `can_blank()` performs no protocol I/O. Pending work returns false for that

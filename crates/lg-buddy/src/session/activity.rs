@@ -154,8 +154,10 @@ impl Activity {
         }
     }
 
-    pub(crate) fn contains(&self, source: SourceId) -> bool {
-        self.sources.contains_key(&source)
+    pub(crate) fn reading(&self, source: SourceId) -> Option<&ActivityObservation> {
+        self.sources
+            .get(&source)
+            .map(|participant| &participant.reading)
     }
 
     /// Push and pull replace the same reading. A wake has its own timestamp
@@ -281,47 +283,39 @@ impl Drop for Activity {
     }
 }
 
-/// Runner-local burst collection. Only stand-alone native wakes coalesce.
-/// Keep updates with readings or pull evidence intact and in FIFO order.
+/// Retain the latest delivered timestamp per desktop source and wake kind
+/// across batches. A combined observation always reaches both facades.
 #[derive(Default)]
 pub(crate) struct ActivityContributions {
     latest: BTreeMap<(SourceId, WakeEvent), Instant>,
-    pending: BTreeMap<(SourceId, WakeEvent), AdapterUpdate>,
 }
 
 impl ActivityContributions {
-    pub(crate) fn collect(&mut self, update: &AdapterUpdate) -> bool {
+    pub(crate) fn can_coalesce(update: &AdapterUpdate) -> bool {
+        matches!(update.source, SourceId::Gnome | SourceId::Wayland)
+            && update.wake.is_some()
+            && update.activity.is_none()
+            && update.inhibition.is_none()
+            && update.pull.is_none()
+    }
+
+    pub(crate) fn record(&mut self, update: &AdapterUpdate) -> bool {
         let Some(event) = update.wake else {
-            return false;
+            return true;
         };
         if !matches!(update.source, SourceId::Gnome | SourceId::Wayland) {
-            return false;
+            return true;
         }
         let key = (update.source, event);
-        let newer = self
+        if self
             .latest
             .get(&key)
-            .is_none_or(|&at| update.observed_at > at);
-        if newer {
-            self.latest.insert(key, update.observed_at);
+            .is_some_and(|&at| update.observed_at <= at)
+        {
+            return !Self::can_coalesce(update);
         }
-        if update.activity.is_some() || update.inhibition.is_some() || update.pull.is_some() {
-            return false;
-        }
-        if newer {
-            self.pending.insert(key, update.clone());
-        }
+        self.latest.insert(key, update.observed_at);
         true
-    }
-
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    pub(crate) fn drain(&mut self) -> Vec<AdapterUpdate> {
-        let mut observations: Vec<_> = std::mem::take(&mut self.pending).into_values().collect();
-        observations.sort_by_key(|update| update.observed_at);
-        observations
     }
 
     pub(crate) fn latest_activity(&self, source: SourceId) -> Option<Instant> {
@@ -329,44 +323,6 @@ impl ActivityContributions {
             .iter()
             .filter_map(|(&(id, _), &at)| (id == source).then_some(at))
             .max()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use SourceId::{Gnome, Wayland};
-
-    fn input(id: SourceId, at: Instant) -> AdapterUpdate {
-        let mut update = AdapterUpdate::new(id, at);
-        update.wake = Some(WakeEvent::IndependentInput);
-        update
-    }
-
-    #[test]
-    fn overlapping_sources_preserve_times_and_do_not_overwrite_newer_input() {
-        let mut sources = ActivityContributions::default();
-        let start = Instant::now();
-        let latest = start + Duration::from_secs(1);
-        assert!(sources.collect(&input(Gnome, latest)));
-        assert!(sources.collect(&input(Gnome, start)));
-        assert!(sources.collect(&input(Wayland, latest)));
-        assert_eq!(
-            sources.drain(),
-            vec![input(Gnome, latest), input(Wayland, latest)]
-        );
-        assert!(sources.drain().is_empty());
-        assert!(sources.collect(&input(Gnome, start)));
-        assert!(sources.drain().is_empty());
-        assert_eq!(sources.latest_activity(Gnome), Some(latest));
-    }
-
-    #[test]
-    fn first_observation_is_delivered_without_registration_or_readiness() {
-        let mut sources = ActivityContributions::default();
-        let update = input(Wayland, Instant::now());
-        assert!(sources.collect(&update));
-        assert_eq!(sources.drain(), vec![update]);
     }
 }
 

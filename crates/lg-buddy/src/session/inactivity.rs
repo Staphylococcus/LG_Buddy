@@ -49,6 +49,8 @@ enum Deadline {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InactivityEngine {
+    #[cfg(test)]
+    pub(crate) update_count: usize,
     blank_after: Duration,
     started_at: Instant,
     measured_activity: Option<Instant>,
@@ -83,6 +85,8 @@ impl InactivityEngine {
         Self {
             blank_after,
             started_at,
+            #[cfg(test)]
+            update_count: 0,
             measured_activity: None,
             native_available: true,
             needs_pull: false,
@@ -148,6 +152,10 @@ impl InactivityEngine {
         inhibition: Option<bool>,
         wake: Option<(InactivityObservation, Instant)>,
     ) -> InactivityDecision {
+        #[cfg(test)]
+        {
+            self.update_count += 1;
+        }
         if let Some(activity) = activity {
             self.observe_evaluation(&activity);
         }

@@ -6,9 +6,81 @@ use crate::session::activity::{
 use crate::session::inactivity::ActivityRequests;
 use crate::sources::desktop::UpdateSink;
 use std::collections::BTreeMap;
+use std::sync::{Mutex, Weak};
 
-const QUEUE_SIZE: usize = 64;
+pub(super) const QUEUE_SIZE: usize = 64;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Keep one wake per desktop source and kind. The consumer closes a
+/// batch by taking its contents before dispatching any screen action.
+pub(super) struct WakeBatch(Mutex<Vec<AdapterUpdate>>);
+
+impl WakeBatch {
+    fn merge(&self, update: &AdapterUpdate) -> bool {
+        let mut wakes = self.0.lock().expect("desktop wakes");
+        if wakes.is_empty() {
+            return false;
+        }
+        if let Some(previous) = wakes
+            .iter_mut()
+            .find(|old| old.source == update.source && old.wake == update.wake)
+        {
+            previous.observed_at = previous.observed_at.max(update.observed_at);
+        } else {
+            wakes.push(update.clone());
+        }
+        true
+    }
+
+    pub(super) fn take(&self) -> Vec<AdapterUpdate> {
+        let mut wakes = std::mem::take(&mut *self.0.lock().expect("desktop wakes"));
+        wakes.sort_by_key(|update| (update.observed_at, update.source, update.wake));
+        wakes
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct RunnerSender {
+    queue: mpsc::SyncSender<RunnerMessage>,
+    tail: Arc<Mutex<Weak<WakeBatch>>>,
+}
+
+impl RunnerSender {
+    pub(super) fn channel() -> (Self, mpsc::Receiver<RunnerMessage>) {
+        let (queue, receiver) = mpsc::sync_channel(QUEUE_SIZE);
+        (
+            Self {
+                queue,
+                tail: Arc::default(),
+            },
+            receiver,
+        )
+    }
+
+    pub(super) fn send(
+        &self,
+        message: RunnerMessage,
+    ) -> Result<(), mpsc::SendError<RunnerMessage>> {
+        // Serialize producers so a lock, DPMS event, or any other message
+        // ends the current burst. The consumer never needs the tail lock.
+        let mut tail = self.tail.lock().expect("runner queue tail");
+        let update = match &message {
+            RunnerMessage::Update(update) if ActivityContributions::can_coalesce(update) => update,
+            _ => {
+                *tail = Weak::new();
+                return self.queue.send(message);
+            }
+        };
+        if tail.upgrade().is_some_and(|batch| batch.merge(update)) {
+            return Ok(());
+        }
+        let batch = Arc::new(WakeBatch(Mutex::new(vec![update.clone()])));
+        *tail = Arc::downgrade(&batch);
+        self.queue
+            .send(RunnerMessage::DesktopWakes(batch))
+            .map_err(|_| mpsc::SendError(message))
+    }
+}
 
 impl UpdateSink for RunnerSender {
     fn send(&self, update: AdapterUpdate) -> Result<(), mpsc::SendError<AdapterUpdate>> {
@@ -76,7 +148,7 @@ impl NativeRunner {
         mut sources: Vec<Box<dyn SourceAdapter>>,
         mode: GamepadActivitySourceMode,
     ) -> Self {
-        let (sender, receiver) = mpsc::sync_channel(QUEUE_SIZE);
+        let (sender, receiver) = RunnerSender::channel();
         if mode != GamepadActivitySourceMode::Disabled {
             sources.push(Box::new(GamepadSource {
                 mode,
@@ -84,7 +156,7 @@ impl NativeRunner {
             }));
         }
         let mut desktop = BTreeMap::new();
-        let activity = Activity::new(sources.iter().filter_map(|source| {
+        let mut activity = Activity::new(sources.iter().filter_map(|source| {
             let id = source.id();
             match id {
                 SourceId::Gnome if backend == ScreenBackend::Wayland => return None,
@@ -102,9 +174,10 @@ impl NativeRunner {
                 },
             ))
         }));
-        let requests = engine.activity_requests();
-        activity.set_idle_interval(requests.idle_interval);
+        activity.set_idle_interval(engine.activity_requests().idle_interval);
         engine.observe_evaluation(&activity.evaluate(Instant::now()));
+        let requests = engine.activity_requests();
+        Self::apply_requests(&mut activity, None, requests);
         let inhibition = config.map(|config| {
             Inhibition::from_capabilities(
                 config,
@@ -148,21 +221,29 @@ impl NativeRunner {
 
     fn sync_requests(&mut self) {
         let next = self.engine.activity_requests();
-        if self.requests.query_pending != next.query_pending {
-            if next.query_pending {
-                self.activity.query();
-            } else {
-                self.activity.cancel_query();
-            }
-        }
-        if self.requests.watch_input_from != next.watch_input_from {
-            if let Some(at) = next.watch_input_from {
-                self.activity.watch_next_input(at);
-            } else {
-                self.activity.cancel_input_watch();
-            }
-        }
+        Self::apply_requests(&mut self.activity, Some(self.requests), next);
         self.requests = next;
+    }
+
+    fn apply_requests(
+        activity: &mut Activity,
+        previous: Option<ActivityRequests>,
+        next: ActivityRequests,
+    ) {
+        if previous.is_some_and(|r| r.query_pending) != next.query_pending {
+            if next.query_pending {
+                activity.query();
+            } else {
+                activity.cancel_query();
+            }
+        }
+        if previous.and_then(|r| r.watch_input_from) != next.watch_input_from {
+            if let Some(at) = next.watch_input_from {
+                activity.watch_next_input(at);
+            } else {
+                activity.cancel_input_watch();
+            }
+        }
     }
 
     fn cancel_gate(&mut self) {
@@ -171,21 +252,41 @@ impl NativeRunner {
         }
     }
 
+    fn desktop_status_change(&self, update: &AdapterUpdate) -> Option<ActivityStatus> {
+        let previous = self.desktop.get(&update.source)?;
+        let status = match update.activity.as_ref()? {
+            ActivityObservation::Available { .. } => ActivityStatus::Available,
+            ActivityObservation::Unavailable(reason) => ActivityStatus::Unavailable(reason.clone()),
+        };
+        (previous != &status).then_some(status)
+    }
+
     fn apply<W: Write, E: SessionActionExecutor>(
         &mut self,
         writer: &mut W,
         dispatcher: &mut SessionEventDispatcher<E>,
         update: AdapterUpdate,
     ) -> Result<(), SessionRunnerError> {
+        if !self.contributions.record(&update) {
+            return Ok(());
+        }
+        // Readiness and the activity reading can change independently. A
+        // source can first become ready with the initial Unknown reading.
+        let status_change = self.desktop_status_change(&update);
+        let reading = update
+            .activity
+            .as_ref()
+            .zip(self.activity.reading(update.source));
+        let changed = reading.is_some_and(|(new, previous)| new != previous);
+        let evaluate = reading.is_some();
         let wake = self.activity.apply(&update);
         if let Some(gate) = &mut self.inhibition {
             gate.apply(&update);
         }
-        let changed = update.activity.is_some() && self.activity.contains(update.source);
-        if changed || wake.is_some() {
+        if status_change.is_some() || changed || wake.is_some() {
             self.cancel_gate();
         }
-        let activity = changed.then(|| self.activity.evaluate(update.observed_at));
+        let activity = evaluate.then(|| self.activity.evaluate(update.observed_at));
         let inhibition = update
             .inhibition
             .as_ref()
@@ -199,35 +300,20 @@ impl NativeRunner {
         if let Some((source, kind, _)) = wake {
             dispatch_wake(writer, dispatcher, source, kind, decision, pending)?;
         }
-        if let (Some(reading), Some(previous)) =
-            (update.activity, self.desktop.get_mut(&update.source))
-        {
-            let status = match reading {
-                ActivityObservation::Available { .. } => ActivityStatus::Available,
-                ActivityObservation::Unavailable(reason) => ActivityStatus::Unavailable(reason),
+        if let Some(status) = status_change {
+            let detail = match &status {
+                ActivityStatus::Available => "ready",
+                ActivityStatus::Unavailable(reason) => reason,
             };
-            if status != *previous {
-                let detail = match &status {
-                    ActivityStatus::Available => "ready",
-                    ActivityStatus::Unavailable(reason) => reason,
-                };
-                writeln!(writer,
-                    "LG Buddy Monitor: activity source={} available={} last_activity_age_ms={:?} detail={}",
-                    desktop_name(update.source),status.is_available(),
-                    self.contributions.latest_activity(update.source).map(|at|at.elapsed().as_millis()), detail)?;
-                *previous = status;
-            }
-        }
-        Ok(())
-    }
-
-    fn flush_inputs<W: Write, E: SessionActionExecutor>(
-        &mut self,
-        writer: &mut W,
-        dispatcher: &mut SessionEventDispatcher<E>,
-    ) -> Result<(), SessionRunnerError> {
-        for update in self.contributions.drain() {
-            self.apply(writer, dispatcher, update)?;
+            writeln!(
+                writer,
+                "LG Buddy Monitor: activity source={} available={} last_activity_age_ms={:?} detail={}",
+                desktop_name(update.source),
+                status.is_available(),
+                self.contributions.latest_activity(update.source).map(|at|at.elapsed().as_millis()),
+                detail
+            )?;
+            self.desktop.insert(update.source, status);
         }
         Ok(())
     }
@@ -238,15 +324,12 @@ impl NativeRunner {
         dispatcher: &mut SessionEventDispatcher<E>,
         message: RunnerMessage,
     ) -> Result<bool, SessionRunnerError> {
-        // Coalesce only contiguous native wake bursts. A combined publication,
-        // lock, DPMS or availability change always separates two bursts.
-        if let RunnerMessage::Update(update) = &message {
-            if self.contributions.collect(update) {
-                return Ok(true);
-            }
-        }
-        self.flush_inputs(writer, dispatcher)?;
         match message {
+            RunnerMessage::DesktopWakes(batch) => {
+                for update in batch.take() {
+                    self.apply(writer, dispatcher, update)?;
+                }
+            }
             RunnerMessage::Update(update) => self.apply(writer, dispatcher, update)?,
             RunnerMessage::SystemBlank {
                 source,
@@ -349,19 +432,14 @@ impl NativeRunner {
         writer: &mut W,
         dispatcher: &mut SessionEventDispatcher<E>,
     ) -> Result<bool, SessionRunnerError> {
-        loop {
-            if let Ok(message) = self.receiver.try_recv() {
-                if !self.message(writer, dispatcher, message)? {
-                    return Ok(false);
-                }
-            } else if self.contributions.has_pending() {
-                // A wake can block on the TV. Recheck the channel on return
-                // before completing a pull or acting on an expired deadline.
-                self.flush_inputs(writer, dispatcher)?;
-            } else {
-                return Ok(true);
+        // A wake can block on the TV. Recheck the channel on return before
+        // completing a pull or acting on an expired deadline.
+        while let Ok(message) = self.receiver.try_recv() {
+            if !self.message(writer, dispatcher, message)? {
+                return Ok(false);
             }
         }
+        Ok(true)
     }
 
     pub(super) fn process_ready<W: Write, E: SessionActionExecutor>(
