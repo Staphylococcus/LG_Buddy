@@ -253,6 +253,27 @@ fn queued_clear_from_replaced_pull_cannot_satisfy_the_new_check() {
 }
 
 #[test]
+fn unchanged_replacement_waits_for_the_queued_reading_it_confirms() {
+    let now = Instant::now();
+    let (power, calls) = pull();
+    let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
+    let (tx, updates) = mpsc::channel();
+    assert!(!gate.can_blank(now));
+    let first = calls.try_recv().unwrap();
+    tx.send(update(PowerDevil, now, Inhibited)).unwrap();
+    first.complete(PullOutcome::Updated);
+    gate.cancel();
+
+    assert!(!gate.can_blank(now));
+    calls.try_recv().unwrap().complete(PullOutcome::Unchanged);
+    assert!(!gate.can_blank(now));
+    assert!(gate.diagnostics().unwrap().checking);
+    gate.apply(&updates.try_recv().unwrap());
+    assert!(!gate.can_blank(now));
+    assert!(!gate.diagnostics().unwrap().pull.as_ref().unwrap().allowed);
+}
+
+#[test]
 fn cancelling_an_in_flight_pull_breaks_continuity_before_clear_recovery() {
     let now = Instant::now();
     let (power, calls) = pull();
