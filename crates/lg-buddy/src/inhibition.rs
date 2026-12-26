@@ -223,7 +223,8 @@ struct Participant {
     state: InhibitionState,
     pulls: PullSeries,
     applied: Option<PullId>,
-    interrupted: Option<PullId>,
+    // Only affects the next request. Published observations carry their own copy.
+    continuous: bool,
 }
 
 struct Measurement {
@@ -239,15 +240,7 @@ impl Measurement {
         }
         let outcome = self.reply.try_recv()?;
         self.outcome = Some(outcome);
-        match outcome {
-            PullOutcome::Unchanged => source.interrupted = None,
-            PullOutcome::Failed if source.applied != Some(self.id) => {
-                source.interrupted = Some(self.id);
-                source.state.unavailable("inhibition check failed");
-            }
-            PullOutcome::Cancelled => source.interrupted = Some(self.id),
-            _ => {}
-        }
+        source.continuous = matches!(outcome, PullOutcome::Updated | PullOutcome::Unchanged);
         Ok(outcome)
     }
 }
@@ -273,10 +266,8 @@ impl PendingCheck {
                 let source = sources.get_mut(&id).unwrap();
                 // A reply may already be ready even if the gate hasn't polled it.
                 // Only interrupted reads break the sequence of observations.
-                if measurement.poll(source).is_err()
-                    && source.pulls.published() != Some(measurement.id)
-                {
-                    source.interrupted = Some(measurement.id);
+                if measurement.poll(source).is_err() {
+                    source.continuous = source.pulls.published() == Some(measurement.id);
                 }
             }
         }
@@ -306,15 +297,12 @@ impl PendingCheck {
             Replies::Sources(measurements) => measurements,
         };
         let mut waiting = false;
-        for (&id, measurement) in measurements {
+        for (&id, measurement) in measurements.iter_mut() {
             let source = sources.get_mut(&id).unwrap();
             match measurement.poll(source) {
                 Ok(PullOutcome::Cancelled) => return Ok(None),
                 Ok(PullOutcome::Updated) => waiting |= source.applied != Some(measurement.id),
-                Ok(PullOutcome::Unchanged) => {
-                    waiting |= source.pulls.published() != source.applied;
-                }
-                Ok(PullOutcome::Failed) => {}
+                Ok(PullOutcome::Unchanged | PullOutcome::Failed) => {}
                 Err(mpsc::TryRecvError::Empty) => waiting = true,
                 Err(error) => return Err(error),
             }
@@ -322,17 +310,45 @@ impl PendingCheck {
         if waiting {
             return Err(mpsc::TryRecvError::Empty);
         }
-        Ok(Some(pull_section(sources)))
+        let section = pull_section(sources, measurements).ok_or(mpsc::TryRecvError::Empty)?;
+        Ok(Some(section))
     }
 }
 
-fn pull_section(sources: &BTreeMap<SourceId, Participant>) -> InhibitionSectionEvaluation {
-    InhibitionSectionEvaluation::from_readings(
-        sources
-            .values()
-            .filter(|source| source.handles.pull.is_some())
-            .map(|source| source.state.evaluate()),
-    )
+fn pull_section(
+    sources: &BTreeMap<SourceId, Participant>,
+    measurements: &BTreeMap<SourceId, Measurement>,
+) -> Option<InhibitionSectionEvaluation> {
+    // Even an unavailable handle or a failed replacement can have an earlier
+    // release in the runner's queue. Only apply() advances observation history.
+    if sources
+        .values()
+        .any(|source| source.pulls.published() != source.applied)
+    {
+        return None;
+    }
+    let readings = sources
+        .iter()
+        .filter(|(_, source)| source.handles.pull.is_some())
+        .map(|(id, source)| {
+            let mut reading = source.state.evaluate();
+            let failure = match measurements.get(id) {
+                None => Some("inhibition check unavailable"),
+                Some(check)
+                    if check.outcome == Some(PullOutcome::Failed)
+                        && source.applied != Some(check.id) =>
+                {
+                    Some("inhibition check failed")
+                }
+                _ => None,
+            };
+            if let Some(reason) = failure {
+                reading.allowed = true;
+                reading.diagnostics.status = InhibitionStatus::Unavailable(reason.into());
+            }
+            reading
+        });
+    Some(InhibitionSectionEvaluation::from_readings(readings))
 }
 
 /// Long-lived inhibition subsystem. The caller polls a quick Boolean gate only
@@ -375,7 +391,7 @@ impl Inhibition {
                         state: InhibitionState::new(name),
                         pulls: PullSeries::default(),
                         applied: None,
-                        interrupted: None,
+                        continuous: false,
                     },
                 )
             })
@@ -445,24 +461,14 @@ impl Inhibition {
         };
         let push_changed =
             source.handles.push.is_some() && source.state.diagnostics.status != *status;
-        // An older queued observation cannot restore continuity across a later
-        // interruption. Only the first subsequent reading starts a new sequence.
-        let mut continuous = true;
-        if let Some(id) = update.pull_id {
-            source.applied = Some(id);
-            if source
-                .interrupted
-                .is_some_and(|interrupted| interrupted < id)
-            {
-                source.interrupted = None;
-                continuous = false;
-            }
+        if let Some(pull) = update.pull {
+            source.applied = Some(pull.id);
         }
         match status {
             InhibitionStatus::Inhibited | InhibitionStatus::Clear => source.state.observe_reading(
                 *status == InhibitionStatus::Inhibited,
                 update.observed_at,
-                continuous,
+                update.pull.is_none_or(|pull| pull.continuous),
             ),
             InhibitionStatus::Absent => source.state.absent(),
             InhibitionStatus::Unavailable(reason) => source.state.unavailable(reason),
@@ -595,10 +601,12 @@ impl Inhibition {
                     continue;
                 };
                 if !pull.is_available() {
-                    source.state.unavailable("inhibition check unavailable");
+                    source.continuous = false;
                     continue;
                 }
-                let (pull_id, request, reply) = source.pulls.request(Arc::clone(&cancelled));
+                let (pull_id, request, reply) = source
+                    .pulls
+                    .request(Arc::clone(&cancelled), source.continuous);
                 measurements.insert(
                     id,
                     Measurement {
@@ -610,7 +618,9 @@ impl Inhibition {
                 pull.query(request);
             }
             if measurements.is_empty() {
-                return Some(pull_section(&self.sources));
+                if let Some(section) = pull_section(&self.sources, &measurements) {
+                    return Some(section);
+                }
             }
             Replies::Sources(measurements)
         };

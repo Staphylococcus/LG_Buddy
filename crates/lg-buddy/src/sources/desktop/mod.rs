@@ -33,7 +33,7 @@ pub struct AdapterUpdate {
     pub activity: Option<ActivityObservation>,
     pub inhibition: Option<InhibitionStatus>,
     pub wake: Option<WakeEvent>,
-    pub(crate) pull_id: Option<PullId>,
+    pub(crate) pull: Option<PullObservation>,
 }
 
 impl AdapterUpdate {
@@ -44,7 +44,7 @@ impl AdapterUpdate {
             activity: None,
             inhibition: None,
             wake: None,
-            pull_id: None,
+            pull: None,
         }
     }
 }
@@ -89,18 +89,30 @@ pub(crate) struct PullSeries {
     published: Arc<AtomicU64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PullId(u64);
+
+/// Keep the relationship to the preceding reading with the observation.
+/// Later requests can complete before the runner delivers this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PullObservation {
+    pub id: PullId,
+    pub continuous: bool,
+}
 
 impl PullSeries {
     pub(crate) fn request(
         &mut self,
         cancelled: Arc<AtomicBool>,
+        continuous: bool,
     ) -> (PullId, PullRequest, mpsc::Receiver<PullOutcome>) {
         self.next += 1;
         let (mut request, reply) = PullRequest::new(cancelled);
         let id = PullId(self.next);
-        request.tracking = Some((id, Arc::clone(&self.published)));
+        request.tracking = Some((
+            PullObservation { id, continuous },
+            Arc::clone(&self.published),
+        ));
         (id, request, reply)
     }
 
@@ -113,7 +125,7 @@ impl PullSeries {
 /// One asynchronous request. Check cancellation before publishing changes.
 /// Consuming the request on completion prevents a second reply.
 pub struct PullRequest {
-    tracking: Option<(PullId, Arc<AtomicU64>)>,
+    tracking: Option<(PullObservation, Arc<AtomicU64>)>,
     cancelled: Arc<AtomicBool>,
     reply: mpsc::Sender<PullOutcome>,
 }
@@ -141,10 +153,10 @@ impl PullRequest {
         if self.is_cancelled() {
             return Ok(());
         }
-        if let Some((id, published)) = &self.tracking {
-            update.pull_id = Some(*id);
+        if let Some((pull, published)) = &self.tracking {
+            update.pull = Some(*pull);
             updates.send(update)?;
-            published.store(id.0, Ordering::Release);
+            published.store(pull.id.0, Ordering::Release);
             Ok(())
         } else {
             updates.send(update)

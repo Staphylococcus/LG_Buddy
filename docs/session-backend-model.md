@@ -163,16 +163,18 @@ push state, fresh pull results and release delay. A changed push status
 cancels a pending check. An unchanged refresh preserves it.
 
 Inhibition adapters use `request.publish` to send their observation on
-the runner's channel before completing the request. Each source numbers
-its pulls so the gate can match a reply to its observation even when
-two readings share a timestamp. An `Updated` reply waits for that pull's
-update. An `Unchanged` reply needs no new update, but the runner must
-first apply the previous reading it confirms.
+the runner's channel before completing the request. Each pull carries
+its source's request number and whether it continues an uninterrupted
+sequence of readings. The runner applies observations in publication
+order. Later replies and cancellations cannot change how the facade
+interprets an earlier observation still in the queue.
 
-Failure drops that source's denial. Cancellation discards the verdict.
-If cancellation interrupts a measurement, the next clear reading counts
-as recovery. A delayed observation from before the interruption cannot
-turn recovery into a release.
+When honoring inhibition, the gate waits for the runner to apply all
+published readings before returning a verdict, even if a replacement
+check fails or the handle becomes unavailable. Failure removes the source's
+denial for that check and preserves any earlier release deadline. Cancellation
+discards the verdict. If it interrupts a measurement, the next clear
+reading counts as recovery.
 
 Only a source's transition from `Inhibited` to `Clear` starts the delay,
 using the observation time. Absence, loss and recovery cannot start it.

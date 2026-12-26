@@ -359,19 +359,28 @@ fn cancelling_an_in_flight_pull_breaks_continuity_before_clear_recovery() {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replacement {
+    Failed,
+    PublishedLoss,
+    Offline,
+}
+
 #[test]
 fn failed_replacement_preserves_the_queued_release() {
-    check_replaced_release(true, false);
-    check_replaced_release(true, true);
+    for replacement in [Replacement::Failed, Replacement::PublishedLoss] {
+        check_replaced_release(replacement, false);
+        check_replaced_release(replacement, true);
+    }
 }
 
 #[test]
 fn unavailable_replacement_preserves_the_queued_release() {
-    check_replaced_release(false, false);
-    check_replaced_release(false, true);
+    check_replaced_release(Replacement::Offline, false);
+    check_replaced_release(Replacement::Offline, true);
 }
 
-fn check_replaced_release(available: bool, delayed: bool) {
+fn check_replaced_release(replacement: Replacement, delayed: bool) {
     let start = Instant::now();
     let online = Arc::new(AtomicBool::new(true));
     let (power, calls) = switchable_pull(online.clone());
@@ -397,10 +406,19 @@ fn check_replaced_release(available: bool, delayed: bool) {
     }
 
     let now = released + SECOND;
+    let available = replacement != Replacement::Offline;
     online.store(available, Ordering::Release);
     assert!(!gate.can_blank(now));
     if available {
-        calls.try_recv().unwrap().complete(PullOutcome::Failed);
+        let next = calls.try_recv().unwrap();
+        if replacement == Replacement::PublishedLoss {
+            next.publish(
+                &tx,
+                update(PowerDevil, now, Unavailable("source lost".into())),
+            )
+            .unwrap();
+        }
+        next.complete(PullOutcome::Failed);
         assert!(!gate.can_blank(now));
     } else {
         assert!(calls.try_recv().is_err());
@@ -410,15 +428,21 @@ fn check_replaced_release(available: bool, delayed: bool) {
         gate.apply(&updates.try_recv().unwrap());
         assert!(!gate.can_blank(now));
     }
+    if replacement == Replacement::PublishedLoss {
+        assert!(gate.diagnostics().unwrap().checking);
+        gate.apply(&updates.try_recv().unwrap());
+        assert!(!gate.can_blank(now));
+    }
     let deadline = released + DELAY;
     let result = gate.diagnostics().unwrap();
     assert_eq!(result.release_not_before, Some(deadline));
-    assert!(matches!(
-        result.pull.as_ref().unwrap().contributions[0]
-            .diagnostics
-            .status,
-        Unavailable(_)
-    ));
+    let status = &result.pull.as_ref().unwrap().contributions[0]
+        .diagnostics
+        .status;
+    assert!(matches!(status, Unavailable(_)));
+    if replacement == Replacement::PublishedLoss {
+        assert_eq!(status, &Unavailable("source lost".into()));
+    }
     if available {
         assert!(!gate.can_blank(deadline));
         calls.try_recv().unwrap().complete(PullOutcome::Failed);
