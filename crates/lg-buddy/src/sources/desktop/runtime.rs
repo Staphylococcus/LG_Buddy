@@ -1,8 +1,6 @@
 //! Bridge the existing desktop protocol loops to runner-owned sources.
-use super::gnome::{inhibition::GnomeInhibition, GnomeSource};
 use super::wayland::WaylandSource;
 use super::*;
-use crate::inhibition::PushInhibitionAdapter;
 use crate::session::activity::{ActivityState, ObservationMode};
 use crate::session::inactivity::InactivityObservation;
 use crate::session::SessionEvent;
@@ -10,35 +8,11 @@ use crate::session_bus::new_session_bus_client;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 
-pub(crate) struct DesktopSource {
-    id: SourceId,
-    activity: Option<Arc<dyn ActivityAdapter>>,
-    inhibition: Option<Arc<GnomeInhibition>>,
-}
+pub(crate) struct WaylandAdapter(pub(crate) Arc<WaylandSource>);
 
-impl DesktopSource {
-    pub(crate) fn gnome(activity: bool, inhibition: bool) -> Self {
-        Self {
-            id: SourceId::Gnome,
-            activity: activity
-                .then(|| Arc::new(GnomeSource::default()) as Arc<dyn ActivityAdapter>),
-            inhibition: inhibition.then(|| Arc::new(GnomeInhibition::default())),
-        }
-    }
-
-    pub(crate) fn wayland(source: WaylandSource) -> Self {
-        Self {
-            id: SourceId::Wayland,
-            activity: Some(Arc::new(source)),
-            inhibition: None,
-        }
-    }
-}
-
-struct DesktopPush(Arc<dyn ActivityAdapter>);
-impl PushActivity for DesktopPush {
+impl PushActivity for WaylandSource {
     fn is_available(&self) -> bool {
-        self.0.status().is_available()
+        self.status().is_available()
     }
 }
 
@@ -77,53 +51,34 @@ pub(crate) fn desktop_update(
     Some(update)
 }
 
-impl SourceAdapter for DesktopSource {
+impl SourceAdapter for WaylandAdapter {
     fn id(&self) -> SourceId {
-        self.id
+        SourceId::Wayland
     }
     fn push_activity(&self) -> Option<Arc<dyn PushActivity>> {
-        Some(Arc::new(DesktopPush(self.activity.clone()?)))
+        Some(self.0.clone())
     }
-    fn push_inhibition(&self) -> Option<Arc<dyn PushInhibition>> {
-        Some(self.inhibition.clone()?)
-    }
-
     fn run(self: Box<Self>, updates: UpdateSender, stop: &AtomicBool) {
-        let Self {
-            id,
-            activity,
-            inhibition,
-        } = *self;
-        std::thread::scope(|scope| {
-            if let Some(inhibition) = inhibition {
-                inhibition.publish_to(updates.clone());
-                scope.spawn(move || inhibition.run(stop));
-            }
-            if let Some(activity) = activity {
-                let input = updates.clone();
-                activity.run(
-                    Arc::new(move |observation| {
-                        if let Some(update) = desktop_update(id, observation) {
-                            let _ = input.send(update);
-                        }
-                    }),
-                    &|status| {
-                        let mut update = AdapterUpdate::new(id, Instant::now());
-                        update.activity = Some(match status {
-                            ActivityStatus::Available => ActivityObservation::Available {
-                                state: ActivityState::Unknown,
-                                mode: ObservationMode::Push,
-                            },
-                            ActivityStatus::Unavailable(reason) => {
-                                ActivityObservation::Unavailable(reason)
-                            }
-                        });
-                        let _ = updates.send(update);
+        let input = updates.clone();
+        self.0.run(
+            Arc::new(move |observation| {
+                if let Some(update) = desktop_update(SourceId::Wayland, observation) {
+                    let _ = input.send(update);
+                }
+            }),
+            &|status| {
+                let mut update = AdapterUpdate::new(SourceId::Wayland, Instant::now());
+                update.activity = Some(match status {
+                    ActivityStatus::Available => ActivityObservation::Available {
+                        state: ActivityState::Unknown,
+                        mode: ObservationMode::Push,
                     },
-                    stop,
-                );
-            }
-        });
+                    ActivityStatus::Unavailable(reason) => ActivityObservation::Unavailable(reason),
+                });
+                let _ = updates.send(update);
+            },
+            stop,
+        );
     }
 }
 

@@ -35,8 +35,8 @@ use crate::session::monitor_diagnostics::MonitorDiagnostics;
 use crate::session::{SessionEvent, SessionObservation};
 use crate::session_bus::{new_system_bus_client, SessionBusClient};
 use crate::session_notifications::spawn_session_notification_service;
-use crate::sources::desktop::gnome::monitor_test_timeout;
-use crate::sources::desktop::runtime::{DesktopSource, KdeSource};
+use crate::sources::desktop::gnome::{monitor_test_timeout, GnomeSource};
+use crate::sources::desktop::runtime::{KdeSource, WaylandAdapter};
 use crate::sources::desktop::wayland::WaylandSource;
 use crate::sources::desktop::{
     ActivityStatus, AdapterUpdate, SourceAdapter, SourceId, UpdateSender,
@@ -867,15 +867,15 @@ fn run_composed_monitor<W: Write, E: SessionActionExecutor>(
     };
     let mut sources: Vec<Box<dyn SourceAdapter>> = Vec::new();
     if configured != ScreenBackend::Wayland || current.is_some() {
-        sources.push(Box::new(DesktopSource::gnome(
+        sources.push(Box::new(GnomeSource::new(
             configured != ScreenBackend::Wayland,
             current.is_some(),
         )));
     }
     if configured != ScreenBackend::Gnome {
-        sources.push(Box::new(DesktopSource::wayland(
+        sources.push(Box::new(WaylandAdapter(Arc::new(
             wayland.unwrap_or_default(),
-        )));
+        ))));
     }
     if current.is_some() {
         for id in [SourceId::PowerDevil, SourceId::KWin] {

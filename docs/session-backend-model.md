@@ -74,9 +74,9 @@ These are the semantic events the runtime should reason about.
 The [native runner](../crates/lg-buddy/src/session/runner/native.rs) uses
 the [source contracts](https://github.com/Staphylococcus/LG_Buddy/issues/372)
 for activity and inhibition. The table shows the target capabilities. At
-[#376](https://github.com/Staphylococcus/LG_Buddy/issues/376) GNOME still
-uses its existing push watches and separate SessionManager loop. It supplies
-no pull activity handle yet.
+[#377](https://github.com/Staphylococcus/LG_Buddy/issues/377) one GNOME
+worker handles Mutter, ScreenSaver and SessionManager. GNOME still uses
+push activity watches only.
 
 The runner constructs one `SourceAdapter` per source, takes the selected
 capability handles and hands the source to one worker. `run` consumes the
@@ -378,10 +378,10 @@ state, and `evaluate()` returns a Boolean permission with matching diagnostics
 without protocol I/O. `evaluate_push_inhibition()` combines these permissions:
 every contributor must allow blanking, and diagnostics retain each result.
 
-GNOME's capability lives in `sources/desktop/gnome/inhibition.rs` and requires
-only SessionManager. It subscribes before querying `IsInhibited(8)` and refreshes
-that same contribution on `InhibitorAdded`/`InhibitorRemoved`. It validates the
-unique owner and reconciles queued changes before publishing a snapshot.
+GNOME's inhibition capability requires only SessionManager. It subscribes
+before querying `IsInhibited(8)` and refreshes that contribution on
+`InhibitorAdded` and `InhibitorRemoved`. It validates the unique owner and
+reconciles queued changes before publishing a snapshot.
 While connected, it also refreshes after 30 seconds without a successful refresh
 to correct drift when notifications are missed. Event-driven refreshes restart
 that interval. These internal queries update the same maintained contribution;
@@ -487,11 +487,20 @@ Current mapping:
 Notes:
 
 - GNOME activity requires GNOME Shell, `org.gnome.ScreenSaver`, and `org.gnome.Mutter.IdleMonitor`.
-- Activity always uses Mutter's one-shot user-active watches, rearmed after each
-  signal. SessionManager is neither required nor queried by the activity source.
-  Unlike `GetIdletime`, watches do not treat the idle-counter reset on inhibitor
-  release as input. When the Mutter owner disappears or changes, the adapter
-  reacquires its bus subscriptions and watches internally.
+- One GNOME worker owns the session bus connection. It reports the initial
+  state of both selected capabilities together. A bus disconnect makes both
+  unavailable in one update. The worker retries with fresh subscriptions,
+  owner lookups and a new watch.
+- A service failure affects only its own capability. GNOME activity works
+  without SessionManager. With explicit Wayland activity, the GNOME worker
+  subscribes only to inhibition and owner changes.
+- The worker dispatches queued Mutter and ScreenSaver signals during
+  SessionManager refreshes. An inhibitor change during a read triggers a
+  fresh query before publication. Owner replacement drops the old contribution
+  before the worker reads the new owner, so recovery cannot imply a release.
+- The worker rearms Mutter's one-shot user-active watch after each valid
+  signal. Only the current owner and watch ID can report input. A counter
+  reset on inhibitor release supplies no input event.
 - LG Buddy owns the configured timeout value for this backend.
 - LG Buddy owns one inactivity deadline. Desktop, auxiliary, active, and wake
   activity reports reset it; expiry after `screen_idle_timeout` triggers blanking.
@@ -632,10 +641,11 @@ The code split is:
 - `crates/lg-buddy/src/session/gamepad/`
   - desktop-independent auxiliary input discovery and activity observations
 - `crates/lg-buddy/src/sources/desktop/gnome.rs`
-  - GNOME session-bus connection, subscriptions, owner validation, Mutter
-    activity watches, event loop, and observation mapping
+  - Mutter activity watches and ScreenSaver signal validation and mapping
+- `crates/lg-buddy/src/sources/desktop/gnome/worker.rs`
+  - shared bus lifecycle, signal dispatch, reconciliation and publication
 - `crates/lg-buddy/src/sources/desktop/gnome/inhibition.rs`
-  - independent SessionManager inhibition state, subscriptions and recovery
+  - SessionManager subscriptions, owner checks and inhibition snapshots
 - `crates/lg-buddy/src/sources/desktop/wayland.rs`
   - native Wayland registry, seat, idle-notification, and activity mapping
 - `crates/lg-buddy/src/sources/linux/dpms.rs`

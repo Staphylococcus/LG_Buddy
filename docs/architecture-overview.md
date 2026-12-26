@@ -395,8 +395,10 @@ The current split is:
   - NetworkManager `pre-down` dispatcher source
   - emits `NetworkTeardownImminent` with the logind sleep-phase reading
 - `sources/desktop/gnome.rs`
-  - owns GNOME session-bus setup, subscriptions, sender validation, Mutter
-    user-active watches, and translation into normalized observations
+  - owns Mutter user-active watches and validates ScreenSaver signals
+- `sources/desktop/gnome/worker.rs`
+  - shares one bus connection and signal loop across activity and inhibition
+    and publishes reconciled updates to the runner
 - `inhibition.rs`
   - independent push/pull inhibition, preference override, release timing,
     cancellable checks and diagnostics behind the Boolean blanking gate
@@ -988,9 +990,10 @@ pull according to the source. The push inhibition section
 combines maintained Boolean permissions with diagnostics. The pull section
 combines fresh, cancellable requests in the same diagnostic shape. PowerDevil
 supplies effective screen policy; an optional [KWin plugin](kwin-integration.md)
-supplies the compositor's native inhibition state. The GNOME capability
-requires only SessionManager and keeps subscriptions, state queries and owner
-recovery internal. It contributes no activity observations. The `Inhibition`
+supplies the compositor's native inhibition state. GNOME needs only
+SessionManager for inhibition. Its worker shares the connection with Mutter
+and ScreenSaver when GNOME activity also participates. It tracks availability
+and recovers each capability independently. The `Inhibition`
 facade joins the sections, owns release timing and cancellable pull work, and
 exposes `can_blank()` when the ordinary activity deadline is due. A denial leaves
 that deadline unchanged and is retried at a bounded cadence. Explicit lock and
@@ -1039,7 +1042,8 @@ The detailed session model is documented in `docs/session-backend-model.md`.
 
 `sources/desktop/gnome.rs` is the native GNOME adapter. It currently provides:
 
-- the GNOME session-bus connection and subscriptions
+- one session-bus worker for the selected GNOME capabilities
+- SessionManager inhibition snapshots and owner validation
 - ScreenSaver sender ownership validation and signal mapping
 - Mutter user-active watches independent of inhibition, and normalized activity
   observations
