@@ -160,14 +160,18 @@ for activity scheduling. Neither read starts a PowerDevil or KWin query.
 
 At the automatic blanking deadline, `can_blank(now)` checks the preference,
 push state, fresh pull results and release delay. A changed push status
-cancels a pending check. An unchanged refresh preserves it.
+cancels a pending check. An unchanged refresh preserves it. The facade
+compares unavailability reasons using the same 512-character limit it
+uses for diagnostics.
 
-Inhibition adapters use `request.publish` to send their observation on
-the runner's channel before completing the request. Each pull carries
-its source's request number and whether it continues an uninterrupted
-sequence of readings. The runner applies observations in publication
-order. Later replies and cancellations cannot change how the facade
-interprets an earlier observation still in the queue.
+Inhibition adapters use `request.publish` for each observation before
+completing a pull. One pull can report both owner loss and a new owner's
+inhibition. The facade tracks how many updates each source has published
+and how many the runner has delivered, including across pull replacement.
+The request number links each reading to its pull. Only the first reading
+can follow an interruption between requests. The runner applies later
+readings in publication order, so a single pull can also establish a
+confirmed release.
 
 When honoring inhibition, the gate waits for the runner to apply all
 published readings before returning a verdict, even if a replacement

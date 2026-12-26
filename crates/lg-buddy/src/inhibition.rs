@@ -222,7 +222,7 @@ struct Participant {
     handles: InhibitionCapabilities,
     state: InhibitionState,
     pulls: PullSeries,
-    applied: Option<PullId>,
+    last_reading: Option<PullId>,
     // Only affects the next request. Published observations carry their own copy.
     continuous: bool,
 }
@@ -267,7 +267,7 @@ impl PendingCheck {
                 // A reply may already be ready even if the gate hasn't polled it.
                 // Only interrupted reads break the sequence of observations.
                 if measurement.poll(source).is_err() {
-                    source.continuous = source.pulls.published() == Some(measurement.id);
+                    source.continuous = source.pulls.published_by(measurement.id);
                 }
             }
         }
@@ -301,7 +301,7 @@ impl PendingCheck {
             let source = sources.get_mut(&id).unwrap();
             match measurement.poll(source) {
                 Ok(PullOutcome::Cancelled) => return Ok(None),
-                Ok(PullOutcome::Updated) => waiting |= source.applied != Some(measurement.id),
+                Ok(PullOutcome::Updated) => waiting |= source.last_reading != Some(measurement.id),
                 Ok(PullOutcome::Unchanged | PullOutcome::Failed) => {}
                 Err(mpsc::TryRecvError::Empty) => waiting = true,
                 Err(error) => return Err(error),
@@ -321,10 +321,7 @@ fn pull_section(
 ) -> Option<InhibitionSectionEvaluation> {
     // Even an unavailable handle or a failed replacement can have an earlier
     // release in the runner's queue. Only apply() advances observation history.
-    if sources
-        .values()
-        .any(|source| source.pulls.published() != source.applied)
-    {
+    if sources.values().any(|source| !source.pulls.caught_up()) {
         return None;
     }
     let readings = sources
@@ -336,7 +333,7 @@ fn pull_section(
                 None => Some("inhibition check unavailable"),
                 Some(check)
                     if check.outcome == Some(PullOutcome::Failed)
-                        && source.applied != Some(check.id) =>
+                        && source.last_reading != Some(check.id) =>
                 {
                     Some("inhibition check failed")
                 }
@@ -390,7 +387,7 @@ impl Inhibition {
                         handles,
                         state: InhibitionState::new(name),
                         pulls: PullSeries::default(),
-                        applied: None,
+                        last_reading: None,
                         continuous: false,
                     },
                 )
@@ -454,26 +451,33 @@ impl Inhibition {
 
     /// Apply observations even while the preference bypasses the final gate.
     pub fn apply(&mut self, update: &AdapterUpdate) {
-        let (Some(source), Some(status)) =
-            (self.sources.get_mut(&update.source), &update.inhibition)
-        else {
+        let Some(source) = self.sources.get_mut(&update.source) else {
             return;
         };
-        let push_changed =
-            source.handles.push.is_some() && source.state.diagnostics.status != *status;
-        if let Some(pull) = update.pull {
-            source.applied = Some(pull.id);
+        if update.pull.is_some() {
+            source.pulls.record_delivery();
         }
+        let Some(status) = &update.inhibition else {
+            return;
+        };
+        let previous = (source.handles.push.is_some() && self.pending.is_some())
+            .then(|| source.state.diagnostics.status.clone());
+        // Only the first reading in a pull can follow an interrupted request.
+        let continuous = match update.pull {
+            Some(pull) => source.last_reading.replace(pull.id) == Some(pull.id) || pull.continuous,
+            None => true,
+        };
         match status {
             InhibitionStatus::Inhibited | InhibitionStatus::Clear => source.state.observe_reading(
                 *status == InhibitionStatus::Inhibited,
                 update.observed_at,
-                update.pull.is_none_or(|pull| pull.continuous),
+                continuous,
             ),
             InhibitionStatus::Absent => source.state.absent(),
             InhibitionStatus::Unavailable(reason) => source.state.unavailable(reason),
         }
-        if push_changed && self.pending.is_some() {
+        // Compare the stored statuses so both reasons use the same diagnostic bound.
+        if previous.is_some_and(|old| old != source.state.diagnostics.status) {
             self.cancel();
         }
     }

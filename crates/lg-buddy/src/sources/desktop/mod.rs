@@ -81,12 +81,19 @@ pub enum PullOutcome {
     Cancelled,
 }
 
-/// A source serializes its observations. Retain the identity of its latest
-/// publication across requests, including when a caller drops a reply.
+/// A source serializes its observations on the runner's FIFO. A single
+/// request can publish several updates before its one completion.
 #[derive(Default)]
 pub(crate) struct PullSeries {
     next: u64,
-    published: Arc<AtomicU64>,
+    published: Arc<Publications>,
+    applied: u64,
+}
+
+#[derive(Default)]
+struct Publications {
+    last_request: AtomicU64,
+    count: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,16 +123,23 @@ impl PullSeries {
         (id, request, reply)
     }
 
-    pub(crate) fn published(&self) -> Option<PullId> {
-        let id = self.published.load(Ordering::Acquire);
-        (id != 0).then_some(PullId(id))
+    pub(crate) fn published_by(&self, id: PullId) -> bool {
+        self.published.last_request.load(Ordering::Acquire) == id.0
+    }
+
+    pub(crate) fn record_delivery(&mut self) {
+        self.applied += 1;
+    }
+
+    pub(crate) fn caught_up(&self) -> bool {
+        self.applied == self.published.count.load(Ordering::Acquire)
     }
 }
 
 /// One asynchronous request. Check cancellation before publishing changes.
 /// Consuming the request on completion prevents a second reply.
 pub struct PullRequest {
-    tracking: Option<(PullObservation, Arc<AtomicU64>)>,
+    tracking: Option<(PullObservation, Arc<Publications>)>,
     cancelled: Arc<AtomicBool>,
     reply: mpsc::Sender<PullOutcome>,
 }
@@ -156,7 +170,8 @@ impl PullRequest {
         if let Some((pull, published)) = &self.tracking {
             update.pull = Some(*pull);
             updates.send(update)?;
-            published.store(pull.id.0, Ordering::Release);
+            published.last_request.store(pull.id.0, Ordering::Release);
+            published.count.fetch_add(1, Ordering::Release);
             Ok(())
         } else {
             updates.send(update)
