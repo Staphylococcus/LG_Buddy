@@ -16,15 +16,18 @@ impl PushInhibition for Push {
     }
 }
 
-struct Pull(mpsc::Sender<PullRequest>);
+struct Pull {
+    requests: mpsc::Sender<PullRequest>,
+    available: Arc<AtomicBool>,
+}
 
 impl PullInhibition for Pull {
     fn is_available(&self) -> bool {
-        true
+        self.available.load(Ordering::Acquire)
     }
 
     fn query(&self, request: PullRequest) {
-        self.0.send(request).unwrap();
+        self.requests.send(request).unwrap();
     }
 }
 
@@ -36,11 +39,20 @@ fn push() -> InhibitionCapabilities {
 }
 
 fn pull() -> (InhibitionCapabilities, mpsc::Receiver<PullRequest>) {
+    switchable_pull(Arc::new(AtomicBool::new(true)))
+}
+
+fn switchable_pull(
+    available: Arc<AtomicBool>,
+) -> (InhibitionCapabilities, mpsc::Receiver<PullRequest>) {
     let (tx, rx) = mpsc::channel();
     (
         InhibitionCapabilities {
             push: None,
-            pull: Some(Arc::new(Pull(tx))),
+            pull: Some(Arc::new(Pull {
+                requests: tx,
+                available,
+            })),
         },
         rx,
     )
@@ -345,6 +357,134 @@ fn cancelling_an_in_flight_pull_breaks_continuity_before_clear_recovery() {
         );
         assert_eq!(gate.diagnostics().unwrap().release_not_before, None);
     }
+}
+
+#[test]
+fn failed_replacement_preserves_the_queued_release() {
+    check_replaced_release(true, false);
+    check_replaced_release(true, true);
+}
+
+#[test]
+fn unavailable_replacement_preserves_the_queued_release() {
+    check_replaced_release(false, false);
+    check_replaced_release(false, true);
+}
+
+fn check_replaced_release(available: bool, delayed: bool) {
+    let start = Instant::now();
+    let online = Arc::new(AtomicBool::new(true));
+    let (power, calls) = switchable_pull(online.clone());
+    let mut gate =
+        Inhibition::from_capabilities(&config(true), DELAY, [(Gnome, push()), (PowerDevil, power)]);
+    assert!(!gate.can_blank(start));
+    apply_measurement(&mut gate, calls.try_recv().unwrap(), start, Inhibited);
+    assert!(!gate.can_blank(start));
+
+    let released = start + SECOND;
+    assert!(!gate.can_blank(released));
+    let first = calls.try_recv().unwrap();
+    let (tx, updates) = mpsc::channel();
+    tx.send(update(Gnome, released, Absent)).unwrap();
+    first
+        .publish(&tx, update(PowerDevil, released, Clear))
+        .unwrap();
+    first.complete(PullOutcome::Updated);
+    // The GNOME change cancels the verdict. The release remains in the runner's FIFO.
+    gate.apply(&updates.try_recv().unwrap());
+    if !delayed {
+        gate.apply(&updates.try_recv().unwrap());
+    }
+
+    let now = released + SECOND;
+    online.store(available, Ordering::Release);
+    assert!(!gate.can_blank(now));
+    if available {
+        calls.try_recv().unwrap().complete(PullOutcome::Failed);
+        assert!(!gate.can_blank(now));
+    } else {
+        assert!(calls.try_recv().is_err());
+    }
+    if delayed {
+        assert!(gate.diagnostics().unwrap().checking);
+        gate.apply(&updates.try_recv().unwrap());
+        assert!(!gate.can_blank(now));
+    }
+    let deadline = released + DELAY;
+    let result = gate.diagnostics().unwrap();
+    assert_eq!(result.release_not_before, Some(deadline));
+    assert!(matches!(
+        result.pull.as_ref().unwrap().contributions[0]
+            .diagnostics
+            .status,
+        Unavailable(_)
+    ));
+    if available {
+        assert!(!gate.can_blank(deadline));
+        calls.try_recv().unwrap().complete(PullOutcome::Failed);
+    }
+    assert!(gate.can_blank(deadline));
+}
+
+#[test]
+fn unchanged_replacement_cannot_turn_queued_recovery_into_release() {
+    check_replaced_recovery(false, false);
+    check_replaced_recovery(false, true);
+}
+
+#[test]
+fn another_cancellation_cannot_turn_queued_recovery_into_release() {
+    check_replaced_recovery(true, false);
+    check_replaced_recovery(true, true);
+}
+
+fn check_replaced_recovery(cancel_again: bool, delayed: bool) {
+    let start = Instant::now();
+    let (power, calls) = pull();
+    let mut gate = Inhibition::from_capabilities(&config(true), DELAY, [(PowerDevil, power)]);
+    assert!(!gate.can_blank(start));
+    apply_measurement(&mut gate, calls.try_recv().unwrap(), start, Inhibited);
+    assert!(!gate.can_blank(start));
+    assert!(!gate.can_blank(start + SECOND));
+    let interrupted = calls.try_recv().unwrap();
+    gate.cancel();
+    assert!(interrupted.is_cancelled());
+    interrupted.complete(PullOutcome::Cancelled);
+
+    let recovered = start + SECOND * 2;
+    assert!(!gate.can_blank(recovered));
+    let recovery = calls.try_recv().unwrap();
+    let (tx, updates) = mpsc::channel();
+    recovery
+        .publish(&tx, update(PowerDevil, recovered, Clear))
+        .unwrap();
+    recovery.complete(PullOutcome::Updated);
+    gate.cancel();
+    if !delayed {
+        gate.apply(&updates.try_recv().unwrap());
+    }
+    assert!(!gate.can_blank(recovered));
+    let replacement = calls.try_recv().unwrap();
+    if cancel_again {
+        gate.cancel();
+        assert!(replacement.is_cancelled());
+        replacement.complete(PullOutcome::Cancelled);
+    } else {
+        replacement.complete(PullOutcome::Unchanged);
+    }
+    if delayed {
+        if !cancel_again {
+            assert!(!gate.can_blank(recovered));
+            assert!(gate.diagnostics().unwrap().checking);
+        }
+        gate.apply(&updates.try_recv().unwrap());
+    }
+    if cancel_again {
+        assert!(!gate.can_blank(recovered));
+        calls.try_recv().unwrap().complete(PullOutcome::Unchanged);
+    }
+    assert!(gate.can_blank(recovered));
+    assert_eq!(gate.diagnostics().unwrap().release_not_before, None);
 }
 
 #[test]
