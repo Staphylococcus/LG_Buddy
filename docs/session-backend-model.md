@@ -149,6 +149,27 @@ queue input before the runner replaces the watch.
 Early input and provider events still reach the engine. Explicit cancellation
 leaves ordinary observation streams running.
 
+### Inhibition facade
+
+`Inhibition::from_capabilities` accepts the runner's inhibition handles
+for [#374](https://github.com/Staphylococcus/LG_Buddy/issues/374). The runner
+owns source startup and shutdown. It calls `apply` even when the user
+bypasses inhibition. `maintained()` reports the observed push contributions.
+`blocks_blanking()` applies the honoring preference to those contributions
+for activity scheduling. Neither read starts a PowerDevil or KWin query.
+
+At the automatic blanking deadline, `can_blank(now)` checks the preference,
+push state, fresh pull results and release delay. A changed push status
+cancels a pending check. An unchanged refresh preserves it. Pull replies
+and observations use separate channels, so an `Updated` reply waits for
+the runner to apply that source's inhibition update. An unchanged reply
+needs no new update. Failure drops that source's denial. Cancellation
+gives the attempt no verdict.
+
+Only a source's transition from `Inhibited` to `Clear` starts the delay,
+using the observation time. Absence, loss and recovery cannot start it.
+The gate leaves the engine's denied deadline intact.
+
 ## Runtime Contract
 
 Native sources publish activity observations with an `EventSource` and original

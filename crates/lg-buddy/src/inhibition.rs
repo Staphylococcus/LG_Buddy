@@ -1,12 +1,14 @@
 //! Inhibition capabilities are independent of activity tracking. Push reads
 //! maintained permission; pull requests current permission. Neither acts on TVs.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, ScreenHonorIdleInhibitorsPolicy};
+use crate::sources::desktop::{AdapterUpdate, PullOutcome, PullRequest, SourceId};
 
 /// Runner-owned sources publish inhibition changes in `AdapterUpdate`.
 /// This handle only reports whether the capability is available.
@@ -17,7 +19,14 @@ pub trait PushInhibition: Send + Sync {
 /// A fresh check publishes observed changes before completing the request.
 pub trait PullInhibition: Send + Sync {
     fn is_available(&self) -> bool;
-    fn query(&self, request: crate::sources::desktop::PullRequest);
+    fn query(&self, request: PullRequest);
+}
+
+/// The runner owns each source and supplies its selected inhibition handles.
+#[derive(Default)]
+pub struct InhibitionCapabilities {
+    pub push: Option<Arc<dyn PushInhibition>>,
+    pub pull: Option<Arc<dyn PullInhibition>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,16 +106,22 @@ pub struct InhibitionSectionEvaluation {
     pub contributions: Vec<InhibitionEvaluation>,
 }
 
+impl InhibitionSectionEvaluation {
+    fn from_readings(readings: impl Iterator<Item = InhibitionEvaluation>) -> Self {
+        let contributions: Vec<_> = readings.collect();
+        Self {
+            allowed: contributions.iter().all(|result| result.allowed),
+            contributions,
+        }
+    }
+}
+
 /// Combine independent inhibition capabilities. Evaluate every contributor so
 /// diagnostics describe the same evaluation, even when an earlier source denies.
 pub fn evaluate_push_inhibition(
     adapters: &[&dyn PushInhibitionAdapter],
 ) -> InhibitionSectionEvaluation {
-    let contributions: Vec<_> = adapters.iter().map(|adapter| adapter.evaluate()).collect();
-    InhibitionSectionEvaluation {
-        allowed: contributions.iter().all(|result| result.allowed),
-        contributions,
-    }
+    InhibitionSectionEvaluation::from_readings(adapters.iter().map(|adapter| adapter.evaluate()))
 }
 
 /// Query every pull contributor for this attempt, including when another
@@ -154,7 +169,7 @@ fn reconcile(
     now: Instant,
     checking: bool,
 ) -> BlankingEvaluation {
-    // Adapter history already distinguishes a release from a clear poll or
+    // Per-source history already distinguishes a release from a clear poll or
     // recovery. Do not infer another transition from aggregate permission.
     let release_not_before = push
         .iter()
@@ -178,15 +193,119 @@ fn reconcile(
     }
 }
 
-struct PullRequest {
+// Compatibility with the blocking adapters until the runner switches to handles.
+struct WorkerRequest {
     cancelled: Arc<AtomicBool>,
     reply: mpsc::Sender<Option<InhibitionSectionEvaluation>>,
 }
 
+struct Workers {
+    push: Vec<Arc<dyn PushInhibitionAdapter>>,
+    requests: Option<mpsc::SyncSender<WorkerRequest>>,
+    stop: Arc<AtomicBool>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.requests.take();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct Participant {
+    handles: InhibitionCapabilities,
+    state: InhibitionState,
+}
+
+struct Measurement {
+    reply: mpsc::Receiver<PullOutcome>,
+    outcome: Option<PullOutcome>,
+    observed: bool,
+}
+
+enum Replies {
+    Worker {
+        reply: mpsc::Receiver<Option<InhibitionSectionEvaluation>>,
+        push: InhibitionSectionEvaluation,
+    },
+    Sources(BTreeMap<SourceId, Measurement>),
+}
+
 struct PendingCheck {
     cancelled: Arc<AtomicBool>,
-    reply: mpsc::Receiver<Option<InhibitionSectionEvaluation>>,
-    push: InhibitionSectionEvaluation,
+    replies: Replies,
+}
+
+impl PendingCheck {
+    fn worker_push_changed(&self, current: &InhibitionSectionEvaluation) -> bool {
+        // Only the old workers require polling. Runner updates invalidate in apply().
+        let Replies::Worker { push, .. } = &self.replies else {
+            return false;
+        };
+        push.contributions
+            .iter()
+            .zip(&current.contributions)
+            .any(|(old, new)| {
+                old.allowed != new.allowed
+                    || old.diagnostics.status != new.diagnostics.status
+                    || old.diagnostics.last_release_at != new.diagnostics.last_release_at
+            })
+    }
+
+    fn try_finish(
+        &mut self,
+        sources: &mut BTreeMap<SourceId, Participant>,
+    ) -> Result<Option<InhibitionSectionEvaluation>, mpsc::TryRecvError> {
+        let measurements = match &mut self.replies {
+            Replies::Worker { reply, .. } => return reply.try_recv(),
+            Replies::Sources(measurements) => measurements,
+        };
+        let mut waiting = false;
+        for (&id, measurement) in measurements {
+            if measurement.outcome.is_none() {
+                let outcome = match measurement.reply.try_recv() {
+                    Ok(outcome) => outcome,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        waiting = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                measurement.outcome = Some(outcome);
+                let source = sources.get_mut(&id).unwrap();
+                match outcome {
+                    PullOutcome::Cancelled => {
+                        source.state.unavailable("inhibition check cancelled");
+                        self.cancelled.store(true, Ordering::Release);
+                        return Ok(None);
+                    }
+                    PullOutcome::Failed if !measurement.observed => {
+                        source.state.unavailable("inhibition check failed");
+                    }
+                    _ => {}
+                }
+            }
+            // The reply and the observation travel on separate channels.
+            waiting |= measurement.outcome == Some(PullOutcome::Updated) && !measurement.observed;
+        }
+        if waiting {
+            return Err(mpsc::TryRecvError::Empty);
+        }
+        Ok(Some(pull_section(sources)))
+    }
+}
+
+fn pull_section(sources: &BTreeMap<SourceId, Participant>) -> InhibitionSectionEvaluation {
+    InhibitionSectionEvaluation::from_readings(
+        sources
+            .values()
+            .filter(|source| source.handles.pull.is_some())
+            .map(|source| source.state.evaluate()),
+    )
 }
 
 /// Long-lived inhibition subsystem. The caller polls a quick Boolean gate only
@@ -195,19 +314,55 @@ struct PendingCheck {
 pub struct Inhibition {
     preference: InhibitionPreferenceEvaluation,
     release_delay: Duration,
-    push: Vec<Arc<dyn PushInhibitionAdapter>>,
-    requests: Option<mpsc::SyncSender<PullRequest>>,
+    sources: BTreeMap<SourceId, Participant>,
+    legacy: Option<Workers>,
     pending: Option<PendingCheck>,
     retry_at: Option<Instant>,
     diagnostics: Option<BlankingEvaluation>,
     completed_diagnostics: Option<BlankingEvaluation>,
-    stop: Arc<AtomicBool>,
-    workers: Vec<JoinHandle<()>>,
 }
 
 impl Inhibition {
     const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+    pub fn from_capabilities(
+        config: &Config,
+        release_delay: Duration,
+        sources: impl IntoIterator<Item = (SourceId, InhibitionCapabilities)>,
+    ) -> Self {
+        let sources = sources
+            .into_iter()
+            .filter(|(_, handles)| handles.push.is_some() || handles.pull.is_some())
+            .map(|(id, handles)| {
+                let name = match id {
+                    SourceId::Gnome => "gnome-session-manager",
+                    SourceId::PowerDevil => "powerdevil",
+                    SourceId::KWin => "kwin",
+                    SourceId::Wayland => "wayland",
+                    SourceId::Gamepad => "gamepad",
+                };
+                (
+                    id,
+                    Participant {
+                        handles,
+                        state: InhibitionState::new(name),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            preference: evaluate_inhibition_preference(config),
+            release_delay,
+            sources,
+            legacy: None,
+            pending: None,
+            retry_at: None,
+            diagnostics: None,
+            completed_diagnostics: None,
+        }
+    }
+
+    /// Keep the current monitor on its blocking adapters until runner integration.
     pub fn new(
         config: &Config,
         release_delay: Duration,
@@ -226,7 +381,7 @@ impl Inhibition {
         // One worker retains the adapters' diagnostic history; each attempt has
         // its own reply channel. Cancelled replies cannot answer a later attempt.
         // The bounded queue also limits work if input repeatedly cancels checks.
-        let (requests, receiver) = mpsc::sync_channel::<PullRequest>(1);
+        let (requests, receiver) = mpsc::sync_channel::<WorkerRequest>(1);
         let worker_stop = Arc::clone(&stop);
         workers.push(thread::spawn(move || {
             while let Ok(request) = receiver.recv() {
@@ -241,18 +396,61 @@ impl Inhibition {
                 let _ = request.reply.send(result);
             }
         }));
-        Self {
-            preference: evaluate_inhibition_preference(config),
-            release_delay,
+        let mut gate = Self::from_capabilities(config, release_delay, []);
+        gate.legacy = Some(Workers {
             push,
             requests: Some(requests),
-            pending: None,
-            retry_at: None,
-            diagnostics: None,
-            completed_diagnostics: None,
             stop,
             workers,
+        });
+        gate
+    }
+
+    /// Apply observations even while the preference bypasses the final gate.
+    pub fn apply(&mut self, update: &AdapterUpdate) {
+        let (Some(source), Some(status)) =
+            (self.sources.get_mut(&update.source), &update.inhibition)
+        else {
+            return;
+        };
+        let push_changed =
+            source.handles.push.is_some() && source.state.diagnostics.status != *status;
+        match status {
+            InhibitionStatus::Inhibited => source.state.observe(true, update.observed_at),
+            InhibitionStatus::Clear => source.state.observe(false, update.observed_at),
+            InhibitionStatus::Absent => source.state.absent(),
+            InhibitionStatus::Unavailable(reason) => source.state.unavailable(reason),
         }
+        if let Some(pending) = &mut self.pending {
+            if push_changed {
+                self.cancel();
+            } else if let Replies::Sources(measurements) = &mut pending.replies {
+                if let Some(measurement) = measurements.get_mut(&update.source) {
+                    measurement.observed = true;
+                }
+            }
+        }
+    }
+
+    /// Raw maintained push evidence, independent of the honoring preference.
+    pub fn maintained(&self) -> InhibitionSectionEvaluation {
+        if let Some(workers) = &self.legacy {
+            return InhibitionSectionEvaluation::from_readings(
+                workers.push.iter().map(|a| a.evaluate()),
+            );
+        }
+        InhibitionSectionEvaluation::from_readings(
+            self.sources
+                .values()
+                .filter(|source| source.handles.push.is_some())
+                .map(|source| source.state.evaluate()),
+        )
+    }
+
+    /// The engine can read this locally. Pull checks and release timing belong
+    /// to the final automatic blanking decision.
+    pub fn blocks_blanking(&self) -> bool {
+        !self.preference.bypass_inhibition && !self.maintained().allowed
     }
 
     /// Settings currently restart the service. This also makes an in-process
@@ -297,26 +495,16 @@ impl Inhibition {
             self.cancel();
             return self.record(None, None, now, false);
         }
-        let adapters: Vec<_> = self.push.iter().map(|adapter| adapter.as_ref()).collect();
-        let push = evaluate_push_inhibition(&adapters);
-        if self.pending.as_ref().is_some_and(|pending| {
-            // Refreshing the same Boolean does not invalidate a check. A source
-            // change or intervening observed release does.
-            pending
-                .push
-                .contributions
-                .iter()
-                .zip(&push.contributions)
-                .any(|(old, new)| {
-                    old.allowed != new.allowed
-                        || old.diagnostics.status != new.diagnostics.status
-                        || old.diagnostics.last_release_at != new.diagnostics.last_release_at
-                })
-        }) {
+        let push = self.maintained();
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.worker_push_changed(&push))
+        {
             self.cancel();
         }
-        if let Some(pending) = &self.pending {
-            match pending.reply.try_recv() {
+        if let Some(pending) = &mut self.pending {
+            match pending.try_finish(&mut self.sources) {
                 Ok(pull) => {
                     self.pending = None;
                     self.retry_at = Some(now + Self::RETRY_INTERVAL);
@@ -332,22 +520,59 @@ impl Inhibition {
             }
         }
         if self.retry_at.is_none_or(|deadline| now >= deadline) {
-            let (reply, receiver) = mpsc::channel();
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let request = PullRequest {
-                cancelled: Arc::clone(&cancelled),
-                reply,
-            };
-            if self.requests.as_ref().unwrap().try_send(request).is_ok() {
-                self.pending = Some(PendingCheck {
-                    cancelled,
-                    reply: receiver,
-                    push: push.clone(),
-                });
+            if let Some(pull) = self.start_check(&push) {
+                return self.record(Some(push), Some(pull), now, false);
             }
             self.retry_at = Some(now + Self::RETRY_INTERVAL);
         }
         self.record(Some(push), None, now, self.pending.is_some())
+    }
+
+    /// Only an empty set of available pull handles can finish immediately.
+    fn start_check(
+        &mut self,
+        push: &InhibitionSectionEvaluation,
+    ) -> Option<InhibitionSectionEvaluation> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let replies = if let Some(workers) = &self.legacy {
+            let (reply, receiver) = mpsc::channel();
+            let request = WorkerRequest {
+                cancelled: Arc::clone(&cancelled),
+                reply,
+            };
+            workers.requests.as_ref().unwrap().try_send(request).ok()?;
+            Replies::Worker {
+                reply: receiver,
+                push: push.clone(),
+            }
+        } else {
+            let mut measurements = BTreeMap::new();
+            for (&id, source) in &mut self.sources {
+                let Some(pull) = &source.handles.pull else {
+                    continue;
+                };
+                if !pull.is_available() {
+                    source.state.unavailable("inhibition check unavailable");
+                    continue;
+                }
+                let (request, reply) = PullRequest::new(Arc::clone(&cancelled));
+                measurements.insert(
+                    id,
+                    Measurement {
+                        reply,
+                        outcome: None,
+                        observed: false,
+                    },
+                );
+                pull.query(request);
+            }
+            if measurements.is_empty() {
+                return Some(pull_section(&self.sources));
+            }
+            Replies::Sources(measurements)
+        };
+        self.pending = Some(PendingCheck { cancelled, replies });
+        None
     }
 
     fn record(
@@ -377,15 +602,10 @@ impl Inhibition {
 impl Drop for Inhibition {
     fn drop(&mut self) {
         self.cancel();
-        self.stop.store(true, Ordering::SeqCst);
-        self.requests.take();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
     }
 }
 
-/// Adapter-owned evidence. Source loss drops its inhibition contribution without
+/// Per-source evidence. Source loss drops its inhibition contribution without
 /// inventing an observed release.
 pub(crate) struct InhibitionState {
     diagnostics: InhibitionDiagnostics,
