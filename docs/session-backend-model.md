@@ -243,12 +243,14 @@ Explicit `gnome` and `wayland` configurations restrict activity to that source.
 The compatibility `detect-backend` presentation remains until #218; its single
 reported value does not select the automatic runtime's source set.
 
-The runner groups consecutive desktop wakes in one queue slot. Each
-publisher keeps the newest timestamp per source and kind in that batch.
-Further wakes in the burst need no extra slots while the runner waits for the TV.
-The runner takes the batch and processes it in timestamp order. A combined
-update, pull publication, availability change, lock, DPMS event or other
-message ends the batch and keeps its place in the queue. The inactivity engine
+The runner keeps 64 queue slots and reserves space at the tail for one
+additional batch of desktop wakes. Even when all 64 slots hold earlier
+messages, the first wake can enter the queue while the runner waits for the
+TV. The GNOME adapter can then rearm its one-shot Mutter watch. Wakes share the
+batch and keep the latest timestamp per source and kind. The runner processes
+the batch in timestamp order. A combined update, pull publication, availability
+change, lock, DPMS event or other message ends the batch and keeps its place
+in the queue. The inactivity engine
 decides how each observation affects policy. Overlapping reports do not
 extend a deadline beyond their observation times or repeat a restore.
 The engine retains valid input history across connection failures.

@@ -273,6 +273,15 @@ fn combined_change_evaluates_once_and_never_blanks_against_partial_state() {
 
 #[test]
 fn source_covers_lock_grace_while_screen_off_is_blocked() {
+    check_lock_grace_with_backlog(native::QUEUE_SIZE - 1);
+}
+
+#[test]
+fn full_queue_before_first_wake_still_allows_rearming_across_lock_grace() {
+    check_lock_grace_with_backlog(native::QUEUE_SIZE);
+}
+
+fn check_lock_grace_with_backlog(occupied: usize) {
     let mut f = Fixture::new(ScreenBackend::Gnome);
     let (started, rx) = mpsc::channel();
     let (resume, wait) = mpsc::channel();
@@ -293,13 +302,14 @@ fn source_covers_lock_grace_while_screen_off_is_blocked() {
         scope.spawn(move || {
             rx.recv().unwrap();
             assert_eq!(*probe.watch.lock().unwrap(), Some(threshold));
-            // Leave exactly one slot. The first wake fills the queue and
-            // Mutter must finish each publication before it can rearm.
-            for _ in 1..native::QUEUE_SIZE {
+            // The runner cannot drain any messages until we release screen_off.
+            // Fill the backlog before Mutter publishes its first firing.
+            for _ in 0..occupied {
                 sender
                     .send(RunnerMessage::Diagnostic("monitor busy".into()))
                     .unwrap();
             }
+            // Mutter can rearm only after each publication returns.
             let start = threshold - Duration::from_secs(1);
             let firings = 2 * native::QUEUE_SIZE as u32;
             let spacing = Duration::from_secs(1) / (firings + 1);
@@ -322,6 +332,39 @@ fn source_covers_lock_grace_while_screen_off_is_blocked() {
         Some(Duration::from_secs(9))
     );
     assert_eq!(*f.probes[0].watch.lock().unwrap(), None);
+}
+
+#[test]
+fn full_queue_keeps_inhibition_and_dpms_ahead_of_the_next_wake() {
+    let mut f = Fixture::new(ScreenBackend::Auto);
+    for _ in 0..native::QUEUE_SIZE - 2 {
+        f.runner
+            .sender
+            .send(RunnerMessage::Diagnostic("monitor busy".into()))
+            .unwrap();
+    }
+    let mut inhibited = AdapterUpdate::new(SourceId::Gnome, f.at(1));
+    inhibited.inhibition = Some(InhibitionStatus::Inhibited);
+    f.updates.send(inhibited).unwrap();
+    f.dpms(2);
+
+    let (published, done) = mpsc::channel();
+    let updates = f.updates.clone();
+    let wake = input(SourceId::Wayland, f.at(3));
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            updates.send(wake).unwrap();
+            let _ = published.send(());
+        });
+        // Only a watchdog: let the consumer drain even on a regression.
+        let result = done.recv_timeout(Duration::from_secs(5));
+        f.flush(4);
+        result.expect("wake publication waited for the consumer");
+    });
+    assert!(f.runner.inhibition.as_ref().unwrap().blocks_blanking());
+    assert_eq!(f.dispatcher.executor.off.len(), 1);
+    assert_eq!(f.dispatcher.executor.off[0].source, EventSource::LinuxDpms);
+    assert_eq!(f.dispatcher.executor.on.len(), 1);
 }
 
 #[test]
@@ -728,7 +771,7 @@ fn overlapping_sources_preserve_times_and_do_not_overwrite_newer_input() {
     };
     let wakes = batch.take();
     assert_eq!(wakes, vec![gnome, wayland]);
-    assert!(receiver.try_recv().is_err());
+    assert!(receiver.try_recv().is_none());
     let mut history = ActivityContributions::default();
     for update in wakes {
         assert!(history.record(&update));

@@ -5,80 +5,125 @@ use crate::session::activity::{
 };
 use crate::session::inactivity::ActivityRequests;
 use crate::sources::desktop::UpdateSink;
-use std::collections::BTreeMap;
-use std::sync::{Mutex, Weak};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Condvar, Mutex};
 
 pub(super) const QUEUE_SIZE: usize = 64;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Keep one wake per desktop source and kind. The consumer closes a
-/// batch by taking its contents before dispatching any screen action.
-pub(super) struct WakeBatch(Mutex<Vec<AdapterUpdate>>);
+/// Keep the latest wake per desktop source and kind.
+pub(super) struct WakeBatch(Vec<AdapterUpdate>);
 
 impl WakeBatch {
-    fn merge(&self, update: &AdapterUpdate) -> bool {
-        let mut wakes = self.0.lock().expect("desktop wakes");
-        if wakes.is_empty() {
-            return false;
-        }
-        if let Some(previous) = wakes
+    fn merge(&mut self, update: AdapterUpdate) {
+        if let Some(previous) = self
+            .0
             .iter_mut()
             .find(|old| old.source == update.source && old.wake == update.wake)
         {
             previous.observed_at = previous.observed_at.max(update.observed_at);
         } else {
-            wakes.push(update.clone());
+            self.0.push(update);
         }
-        true
     }
 
-    pub(super) fn take(&self) -> Vec<AdapterUpdate> {
-        let mut wakes = std::mem::take(&mut *self.0.lock().expect("desktop wakes"));
-        wakes.sort_by_key(|update| (update.observed_at, update.source, update.wake));
-        wakes
+    pub(super) fn take(mut self) -> Vec<AdapterUpdate> {
+        self.0
+            .sort_by_key(|update| (update.observed_at, update.source, update.wake));
+        self.0
     }
+}
+
+/// One FIFO with room for QUEUE_SIZE messages plus a trailing wake batch.
+/// Only a desktop wake can append past the limit. Further wakes merge into
+/// that same batch until the consumer makes room for another message.
+struct RunnerQueue {
+    messages: Mutex<Option<VecDeque<RunnerMessage>>>,
+    ready: Condvar,
+    space: Condvar,
 }
 
 #[derive(Clone)]
-pub(super) struct RunnerSender {
-    queue: mpsc::SyncSender<RunnerMessage>,
-    tail: Arc<Mutex<Weak<WakeBatch>>>,
-}
+pub(super) struct RunnerSender(Arc<RunnerQueue>);
+pub(super) struct RunnerReceiver(Arc<RunnerQueue>);
 
 impl RunnerSender {
-    pub(super) fn channel() -> (Self, mpsc::Receiver<RunnerMessage>) {
-        let (queue, receiver) = mpsc::sync_channel(QUEUE_SIZE);
-        (
-            Self {
-                queue,
-                tail: Arc::default(),
-            },
-            receiver,
-        )
+    pub(super) fn channel() -> (Self, RunnerReceiver) {
+        let queue = Arc::new(RunnerQueue {
+            messages: Mutex::new(Some(VecDeque::with_capacity(QUEUE_SIZE + 1))),
+            ready: Condvar::new(),
+            space: Condvar::new(),
+        });
+        (Self(queue.clone()), RunnerReceiver(queue))
     }
 
     pub(super) fn send(
         &self,
         message: RunnerMessage,
     ) -> Result<(), mpsc::SendError<RunnerMessage>> {
-        // Serialize producers so a lock, DPMS event, or any other message
-        // ends the current burst. The consumer never needs the tail lock.
-        let mut tail = self.tail.lock().expect("runner queue tail");
-        let update = match &message {
-            RunnerMessage::Update(update) if ActivityContributions::can_coalesce(update) => update,
-            _ => {
-                *tail = Weak::new();
-                return self.queue.send(message);
-            }
-        };
-        if tail.upgrade().is_some_and(|batch| batch.merge(update)) {
-            return Ok(());
+        let wake = matches!(&message, RunnerMessage::Update(update) if ActivityContributions::can_coalesce(update));
+        let mut state = self.0.messages.lock().expect("runner queue");
+        if !wake {
+            // Waiting for ordinary capacity releases the lock, so even a
+            // blocked producer cannot keep Mutter from rearming.
+            state = self
+                .0
+                .space
+                .wait_while(state, |queue| {
+                    queue
+                        .as_ref()
+                        .is_some_and(|messages| messages.len() >= QUEUE_SIZE)
+                })
+                .expect("runner queue");
         }
-        let batch = Arc::new(WakeBatch(Mutex::new(vec![update.clone()])));
-        *tail = Arc::downgrade(&batch);
-        self.queue
-            .send(RunnerMessage::DesktopWakes(batch))
-            .map_err(|_| mpsc::SendError(message))
+        let Some(queue) = state.as_mut() else {
+            return Err(mpsc::SendError(message));
+        };
+        match message {
+            RunnerMessage::Update(update) if wake => {
+                if let Some(RunnerMessage::DesktopWakes(batch)) = queue.back_mut() {
+                    batch.merge(update);
+                    return Ok(());
+                }
+                queue.push_back(RunnerMessage::DesktopWakes(WakeBatch(vec![update])));
+            }
+            other => queue.push_back(other),
+        }
+        self.0.ready.notify_one();
+        Ok(())
+    }
+}
+
+impl RunnerReceiver {
+    fn recv_timeout(&self, timeout: Duration) -> Option<RunnerMessage> {
+        let mut state = self.0.messages.lock().expect("runner queue");
+        if !timeout.is_zero() {
+            (state, _) = self
+                .0
+                .ready
+                .wait_timeout_while(state, timeout, |queue| {
+                    queue.as_ref().is_some_and(VecDeque::is_empty)
+                })
+                .expect("runner queue");
+        }
+        let queue = state.as_mut()?;
+        let message = queue.pop_front()?;
+        if queue.len() < QUEUE_SIZE {
+            self.0.space.notify_one();
+        }
+        Some(message)
+    }
+
+    pub(super) fn try_recv(&self) -> Option<RunnerMessage> {
+        self.recv_timeout(Duration::ZERO)
+    }
+}
+
+impl Drop for RunnerReceiver {
+    fn drop(&mut self) {
+        // Disconnect before joining workers, including senders waiting for space.
+        *self.0.messages.lock().expect("runner queue") = None;
+        self.0.space.notify_all();
     }
 }
 
@@ -114,7 +159,7 @@ pub(super) struct NativeRunner {
     backend: ScreenBackend,
     pub(super) sender: RunnerSender,
     // Drop the receiver and cancel facade requests before joining producers.
-    receiver: mpsc::Receiver<RunnerMessage>,
+    receiver: RunnerReceiver,
     pub(super) activity: Activity,
     pub(super) inhibition: Option<Inhibition>,
     pub(super) engine: InactivityEngine,
@@ -434,7 +479,7 @@ impl NativeRunner {
     ) -> Result<bool, SessionRunnerError> {
         // A wake can block on the TV. Recheck the channel on return before
         // completing a pull or acting on an expired deadline.
-        while let Ok(message) = self.receiver.try_recv() {
+        while let Some(message) = self.receiver.try_recv() {
             if !self.message(writer, dispatcher, message)? {
                 return Ok(false);
             }
@@ -502,7 +547,7 @@ impl NativeRunner {
                 self.inhibition.as_ref(),
                 &self.engine,
             );
-            if let Ok(message) = self.receiver.recv_timeout(POLL_INTERVAL) {
+            if let Some(message) = self.receiver.recv_timeout(POLL_INTERVAL) {
                 if !self.message(writer, dispatcher, message)? {
                     break;
                 }

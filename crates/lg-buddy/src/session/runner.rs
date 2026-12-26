@@ -1314,7 +1314,7 @@ fn run_gamepad_activity_process(updates: UpdateSender, sender: RunnerSender, sto
 }
 
 enum RunnerMessage {
-    DesktopWakes(Arc<native::WakeBatch>),
+    DesktopWakes(native::WakeBatch),
     Update(AdapterUpdate),
     EligibilityChanged,
     SystemBlank {
@@ -2206,14 +2206,14 @@ system_sleep_wake_policy={policy}
 
         report_logind_lock_monitor_error(&sender, LogindSessionError::NoCurrentGraphicalSession);
 
-        match receiver.recv().expect("availability diagnostic") {
+        match receiver.try_recv().expect("availability diagnostic") {
             RunnerMessage::Diagnostic(message) => {
                 assert!(message.contains("session lock monitoring unavailable"));
                 assert!(message.contains("no active local graphical logind session"));
             }
             _ => panic!("optional logind source must not terminate the native monitor"),
         }
-        assert!(receiver.try_recv().is_err());
+        assert!(receiver.try_recv().is_none());
     }
 
     #[test]
@@ -2385,7 +2385,7 @@ system_sleep_wake_policy={policy}
             GamepadDeviceEventRefresh::NotRequested
         );
         assert!(monitor.is_none());
-        match receiver.recv().expect("diagnostic") {
+        match receiver.try_recv().expect("diagnostic") {
             RunnerMessage::Diagnostic(message) => assert_eq!(
                 message,
                 "gamepad device event monitor stopped: boom; falling back to periodic reconciliation"
