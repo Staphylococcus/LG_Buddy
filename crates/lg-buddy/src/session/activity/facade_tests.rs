@@ -288,6 +288,47 @@ fn only_first_eligible_input_fulfills_a_shared_watch_and_wakes_stay_distinct() {
 }
 
 #[test]
+fn queued_input_fulfills_and_cancels_the_replacement_watch_on_every_source() {
+    let first = Instant::now();
+    let replacement = first + Duration::from_secs(1);
+    let observed_at = first + Duration::from_secs(2);
+    let gnome = Arc::new(Fake::default());
+    let pad = Arc::new(Fake::default());
+    let mut activity = Activity::new([(Gnome, gnome.push()), (Gamepad, pad.push())]);
+    let (tx, updates) = mpsc::channel();
+
+    activity.watch_next_input(first);
+    tx.send(wake(Gnome, observed_at, WakeEvent::IndependentInput))
+        .unwrap();
+    // Replace the watch while the GNOME observation is still in the queue.
+    activity.watch_next_input(replacement);
+    for source in [&gnome, &pad] {
+        assert_eq!(
+            *source.watches.lock().unwrap(),
+            [Some(first), None, Some(replacement)]
+        );
+    }
+
+    assert_eq!(
+        activity.apply(&updates.try_recv().unwrap()),
+        Some(WakeObservation {
+            source: Gnome,
+            observed_at,
+            event: WakeEvent::IndependentInput,
+            fulfills_watch: true,
+        })
+    );
+    for source in [&gnome, &pad] {
+        assert_eq!(
+            *source.watches.lock().unwrap(),
+            [Some(first), None, Some(replacement), None]
+        );
+    }
+    let next = wake(Gamepad, observed_at, WakeEvent::IndependentInput);
+    assert!(!activity.apply(&next).unwrap().fulfills_watch);
+}
+
+#[test]
 fn cancelling_the_watch_keeps_the_ordinary_input_stream() {
     let at = Instant::now();
     let native = Arc::new(Fake::default());

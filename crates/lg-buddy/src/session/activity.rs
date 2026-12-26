@@ -167,8 +167,7 @@ impl Activity {
         let fulfills_watch = update.wake == Some(WakeEvent::IndependentInput)
             && self.watch.is_some_and(|at| update.observed_at >= at);
         if fulfills_watch {
-            // The one-shot at the reporting source has already fired.
-            source.watching = false;
+            // The reporting source may have queued this input before we replaced its watch.
             self.cancel_input_watch();
         } else if update.activity.is_some() && self.watch.is_some() {
             source.sync_watch(self.watch);

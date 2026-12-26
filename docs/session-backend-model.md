@@ -143,7 +143,9 @@ signals its adapters and discards its reply channels.
 `apply` forwards each wake directly with its source, kind and original
 observation time. The facade keeps no wake queue. A single input watch
 spans available push handles. The first independent input at or after
-the requested instant fulfills the watch and cancels the other watches.
+the requested instant fulfills the watch. The facade cancels all current
+registrations, including the reporting source's, because that source can
+queue input before the runner replaces the watch.
 Early input and provider events still reach the engine. Explicit cancellation
 leaves ordinary observation streams running.
 
