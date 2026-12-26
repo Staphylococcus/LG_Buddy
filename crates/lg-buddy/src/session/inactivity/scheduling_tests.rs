@@ -81,7 +81,7 @@ fn startup_is_only_a_fallback_when_a_measurement_predates_the_monitor() {
         now = next;
     }
     assert_eq!(
-        engine.observe_deadline(expiry, || panic!("pull mode"), || true),
+        engine.observe_deadline(expiry, || reading(Some(last_input), true), || true),
         BlankNow
     );
 }
@@ -171,7 +171,7 @@ fn unchanged_and_failed_queries_advance_from_completion_and_respect_both_caps() 
         let expiry = start + timeout;
         assert_eq!(due(&engine, now), Some(expiry));
         assert_eq!(
-            engine.observe_deadline(expiry, || panic!("cached reading"), || false),
+            engine.observe_deadline(expiry, || reading(Some(start), true), || false),
             NoOp
         );
         assert_eq!(engine.observe_time(expiry, || true), BlankNow);

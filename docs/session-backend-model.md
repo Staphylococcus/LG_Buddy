@@ -198,9 +198,10 @@ The engine uses monitor startup only when it has no activity timestamp.
 A measurement can place the last activity before startup.
 Loss of all native sources suspends automatic blanking and measurements.
 
-`time_until_action` reports the next deadline. In push mode,
-`observe_deadline` checks the local Activity evaluation at expiry so ongoing
-activity can keep the screen on. When Activity needs pull and maintained
+`time_until_action` reports the next deadline. At a blanking deadline,
+`observe_deadline` checks all current Activity contributions locally before
+consulting the final gate. Ongoing push activity can keep the screen on
+even when inhibition cancelled a query. When Activity needs pull and maintained
 inhibition allows blanking, the engine requests a measurement halfway
 through the remaining interval. It skips the local evaluation at that point.
 The minimum spacing is one second or a tenth of the timeout, whichever is

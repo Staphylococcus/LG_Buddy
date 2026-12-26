@@ -326,17 +326,16 @@ impl InactivityEngine {
         }
     }
 
-    /// Recheck ongoing push activity locally at expiry. At a query deadline
-    /// request a fresh reading directly, without refreshing a cached Active.
+    /// Recheck all current contributions at blanking expiry, even if a
+    /// cancelled pull left no reply. Query deadlines request a fresh reading
+    /// directly, without refreshing a cached Active.
     pub fn observe_deadline(
         &mut self,
         now: Instant,
         evaluate: impl FnOnce() -> ActivityEvaluation,
         can_blank: impl FnOnce() -> bool,
     ) -> InactivityDecision {
-        if !self.needs_pull
-            && matches!(self.next_deadline(), Some((at, Deadline::Blank)) if at <= now)
-        {
+        if matches!(self.next_deadline(), Some((at, Deadline::Blank)) if at <= now) {
             self.observe_evaluation(&evaluate());
         }
         self.observe_time(now, can_blank)
