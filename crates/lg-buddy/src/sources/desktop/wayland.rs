@@ -64,6 +64,7 @@ impl WaylandSource {
         &self,
         connection: Connection,
         publish: ActivityPublisher,
+        status_changed: &dyn Fn(ActivityStatus),
         stop: &AtomicBool,
     ) -> Result<(), WaylandProviderError> {
         let (mut event_queue, mut state, _) = initialize_provider(
@@ -75,6 +76,7 @@ impl WaylandSource {
             stop,
         )?;
         *self.status.lock().expect("Wayland activity status") = ActivityStatus::Available;
+        status_changed(ActivityStatus::Available);
         while state.running && !stop.load(Ordering::SeqCst) {
             dispatch_once(&mut event_queue, &mut state)?;
             if let Some(err) = state.take_error() {
@@ -86,7 +88,12 @@ impl WaylandSource {
 }
 
 impl ActivityAdapter for WaylandSource {
-    fn run(&self, publish: ActivityPublisher, stop: &AtomicBool) {
+    fn run(
+        &self,
+        publish: ActivityPublisher,
+        status_changed: &dyn Fn(ActivityStatus),
+        stop: &AtomicBool,
+    ) {
         let mut connection = self
             .initial_connection
             .lock()
@@ -97,12 +104,15 @@ impl ActivityAdapter for WaylandSource {
                 .take()
                 .map(Ok)
                 .unwrap_or_else(reconnect_wayland)
-                .and_then(|connection| self.run_connection(connection, Arc::clone(&publish), stop));
+                .and_then(|connection| {
+                    self.run_connection(connection, Arc::clone(&publish), status_changed, stop)
+                });
             *self.status.lock().expect("Wayland activity status") =
                 ActivityStatus::unavailable(result.err().map_or_else(
                     || "activity monitoring stopped".to_string(),
                     |err| err.to_string(),
                 ));
+            status_changed(self.status());
             wait_for_retry(stop);
         }
     }
@@ -1185,6 +1195,7 @@ mod tests {
                         .unwrap();
                     finish_setup.send(()).unwrap();
                 }),
+                &|_| {},
                 &worker_stop,
             );
             finished.send(()).unwrap();
@@ -1222,8 +1233,12 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let source = super::WaylandSource::new(None);
-            let result =
-                source.run_connection(connection, std::sync::Arc::new(|_| {}), &worker_stop);
+            let result = source.run_connection(
+                connection,
+                std::sync::Arc::new(|_| {}),
+                &|_| {},
+                &worker_stop,
+            );
             sender.send(result).unwrap();
         });
         use std::io::Read;

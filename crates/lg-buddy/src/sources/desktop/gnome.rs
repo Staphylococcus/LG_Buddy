@@ -49,10 +49,16 @@ pub(crate) struct GnomeSource {
 }
 
 impl ActivityAdapter for GnomeSource {
-    fn run(&self, publish: ActivityPublisher, stop: &AtomicBool) {
+    fn run(
+        &self,
+        publish: ActivityPublisher,
+        status_changed: &dyn Fn(ActivityStatus),
+        stop: &AtomicBool,
+    ) {
         while !stop.load(Ordering::SeqCst) {
             let result = GnomeConnection::connect().and_then(|connection| {
                 *self.status.lock().expect("GNOME activity status") = ActivityStatus::Available;
+                status_changed(ActivityStatus::Available);
                 connection.run(
                     |observation| {
                         publish(observation);
@@ -66,6 +72,7 @@ impl ActivityAdapter for GnomeSource {
                     || "activity monitoring stopped".to_string(),
                     |err| err.to_string(),
                 ));
+            status_changed(self.status());
             wait_for_retry(stop);
         }
     }

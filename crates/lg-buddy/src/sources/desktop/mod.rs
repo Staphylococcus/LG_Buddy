@@ -1,6 +1,7 @@
 pub mod gnome;
 pub mod kwin;
 pub mod powerdevil;
+pub(crate) mod runtime;
 pub mod wayland;
 
 use std::sync::{
@@ -49,6 +50,20 @@ impl AdapterUpdate {
     }
 }
 
+/// Enqueue directly into the owner's channel. A pull's completion can only
+/// follow publication, including when the bounded runner queue is full.
+pub trait UpdateSink: Send + Sync {
+    fn send(&self, update: AdapterUpdate) -> Result<(), mpsc::SendError<AdapterUpdate>>;
+}
+
+impl UpdateSink for mpsc::Sender<AdapterUpdate> {
+    fn send(&self, update: AdapterUpdate) -> Result<(), mpsc::SendError<AdapterUpdate>> {
+        mpsc::Sender::send(self, update)
+    }
+}
+
+pub type UpdateSender = Arc<dyn UpdateSink>;
+
 /// The runner takes the selected handles before handing the source to one
 /// worker. A missing handle means unsupported, not temporarily unavailable.
 /// Only the owner runs the source and signals shutdown through `stop`.
@@ -68,7 +83,7 @@ pub trait SourceAdapter: Send {
         None
     }
 
-    fn run(self: Box<Self>, updates: mpsc::Sender<AdapterUpdate>, stop: &AtomicBool);
+    fn run(self: Box<Self>, updates: UpdateSender, stop: &AtomicBool);
 }
 
 /// Measurements travel through the update channel. The requester gets a
@@ -161,7 +176,7 @@ impl PullRequest {
     /// in its queue, cancelling the reply cannot retract that observation.
     pub fn publish(
         &self,
-        updates: &mpsc::Sender<AdapterUpdate>,
+        updates: &dyn UpdateSink,
         mut update: AdapterUpdate,
     ) -> Result<(), mpsc::SendError<AdapterUpdate>> {
         if self.is_cancelled() {
@@ -176,6 +191,10 @@ impl PullRequest {
         } else {
             updates.send(update)
         }
+    }
+
+    pub(crate) fn cancellation(&self) -> &AtomicBool {
+        &self.cancelled
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -221,7 +240,12 @@ impl ActivityStatus {
 /// Runs for the application's lifetime. Connection recovery and protocol
 /// validation stay inside the adapter; emitted observations are already valid.
 pub(crate) trait ActivityAdapter: Send + Sync {
-    fn run(&self, publish: ActivityPublisher, stop: &AtomicBool);
+    fn run(
+        &self,
+        publish: ActivityPublisher,
+        status_changed: &dyn Fn(ActivityStatus),
+        stop: &AtomicBool,
+    );
     fn status(&self) -> ActivityStatus;
 }
 

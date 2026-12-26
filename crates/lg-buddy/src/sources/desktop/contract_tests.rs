@@ -73,7 +73,7 @@ impl SourceAdapter for FakeAdapter {
         Some(self.source.clone())
     }
 
-    fn run(self: Box<Self>, updates: mpsc::Sender<AdapterUpdate>, stop: &AtomicBool) {
+    fn run(self: Box<Self>, updates: UpdateSender, stop: &AtomicBool) {
         self.lifecycle.send("started").unwrap();
         let mut update = AdapterUpdate::new(self.id(), self.at);
         update.activity = Some(ActivityObservation::Available {
@@ -115,7 +115,7 @@ fn shared_source_starts_once_and_reports_inhibition_loss_without_losing_activity
     let (tx, updates) = mpsc::channel();
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let worker = scope.spawn(|| adapter.run(tx, &stop));
+        let worker = scope.spawn(|| adapter.run(Arc::new(tx), &stop));
         let first = updates.recv().unwrap();
         let loss = updates.recv().unwrap();
         let availability = (

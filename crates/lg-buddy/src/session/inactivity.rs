@@ -141,6 +141,28 @@ impl InactivityEngine {
         }
     }
 
+    /// Reconcile one source publication before deciding whether to restore.
+    pub(crate) fn observe_update(
+        &mut self,
+        activity: Option<ActivityEvaluation>,
+        inhibition: Option<bool>,
+        wake: Option<(InactivityObservation, Instant)>,
+    ) -> InactivityDecision {
+        if let Some(activity) = activity {
+            self.observe_evaluation(&activity);
+        }
+        if let Some(blocks) = inhibition {
+            self.observe_inhibition(blocks);
+        }
+        wake.map_or(InactivityDecision::NoOp, |(kind, at)| {
+            self.observe_activity(kind, at)
+        })
+    }
+
+    pub(crate) fn cancel_activity_query(&mut self) {
+        self.query_pending = false;
+    }
+
     /// The facade can refine or withdraw its estimate. Only accepted wake
     /// observations advance the input floor or restore the picture.
     pub fn observe_evaluation(&mut self, activity: &ActivityEvaluation) {
@@ -341,8 +363,7 @@ impl InactivityEngine {
         self.observe_time(now, can_blank)
     }
 
-    /// Process the current schedule without an Activity facade. The native
-    /// runner uses this entry point until it adopts `observe_deadline`.
+    /// Process the current schedule without an Activity facade.
     pub fn observe_time(
         &mut self,
         observed_at: Instant,

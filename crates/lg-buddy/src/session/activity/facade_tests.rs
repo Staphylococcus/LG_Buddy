@@ -2,7 +2,7 @@ use super::*;
 use crate::sources::desktop::{AdapterUpdate, PullOutcome, SourceId};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, Mutex,
 };
 use ActivityState::{Active, LastActiveAt, Unknown};
 use ObservationMode::{Push, PushWithPull};
