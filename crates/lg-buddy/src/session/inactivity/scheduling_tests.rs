@@ -97,9 +97,10 @@ fn inhibition_and_mode_changes_stop_and_resume_queries_without_moving_activity()
     engine.observe_inhibition(true);
     assert!(!engine.activity_requests().query_pending);
     engine.complete_activity_query(now + SECOND);
-    assert_eq!(due(&engine, now), Some(start + 30 * SECOND));
+    let resumed = now + SECOND;
+    assert_eq!(due(&engine, resumed), Some(start + 30 * SECOND));
     engine.observe_inhibition(false);
-    let next = due(&engine, now).unwrap();
+    let next = due(&engine, resumed).unwrap();
     assert!(next >= now + SECOND && next < start + 30 * SECOND);
     query(&mut engine, next);
     engine.observe_evaluation(&reading(None, false));
@@ -109,28 +110,30 @@ fn inhibition_and_mode_changes_stop_and_resume_queries_without_moving_activity()
 
 #[test]
 fn unchanged_and_failed_queries_advance_from_completion_and_respect_both_caps() {
-    for (timeout, spacing) in [(20 * SECOND, SECOND), (2 * SECOND, SECOND / 5)] {
+    // The first reply arrives late. Subsequent requests complete immediately.
+    // The 1 s cap lands exactly at expiry in the first case. In the second,
+    // the 200 ms cap leaves 25 ms until expiry.
+    for (seconds, reply_ms, queries_ms) in [
+        (20, 12_000, [16_000, 18_000, 19_000]),
+        (2, 1_100, [1_550, 1_775, 1_975]),
+    ] {
         let start = Instant::now();
+        let timeout = seconds * SECOND;
         let mut engine = InactivityEngine::new(timeout, start);
         engine.observe_evaluation(&reading(Some(start), true));
-        let first = start + timeout / 2;
-        query(&mut engine, first);
-        let reply = first + spacing / 2;
+        query(&mut engine, start + timeout / 2);
         // Unchanged and failed requests complete without publishing new readings.
-        engine.complete_activity_query(reply);
-        let mut last = reply;
-        while last < start + timeout {
-            let at = due(&engine, last).unwrap();
-            let remaining = (start + timeout) - last;
-            assert_eq!(at, last + (remaining / 2).max(spacing).min(remaining));
-            if at == start + timeout {
-                break;
-            }
+        let mut now = start + Duration::from_millis(reply_ms);
+        engine.complete_activity_query(now);
+        for ms in queries_ms {
+            let at = start + Duration::from_millis(ms);
+            assert_eq!(due(&engine, now), Some(at));
             query(&mut engine, at);
             engine.complete_activity_query(at);
-            last = at;
+            now = at;
         }
         let expiry = start + timeout;
+        assert_eq!(due(&engine, now), Some(expiry));
         assert_eq!(
             engine.observe_deadline(expiry, || panic!("cached reading"), || false),
             NoOp
@@ -138,6 +141,29 @@ fn unchanged_and_failed_queries_advance_from_completion_and_respect_both_caps() 
         assert_eq!(engine.observe_time(expiry, || true), BlankNow);
         assert_eq!(engine.activity_requests().watch_input_from, Some(expiry));
     }
+}
+
+#[test]
+fn invalidation_after_failed_measurements_exposes_the_independent_input_deadline() {
+    let start = Instant::now();
+    let mut engine = InactivityEngine::new(20 * SECOND, start);
+    engine.observe_activity(UserActivityObserved, start + 5 * SECOND);
+    engine.observe_evaluation(&reading(Some(start + 12 * SECOND), true));
+    query(&mut engine, start + 22 * SECOND);
+    // The adapter retains the reading on failure, then publishes Unknown
+    // before completing the second attempt. The engine counts no failures.
+    engine.complete_activity_query(start + 22 * SECOND);
+    let second = start + 27 * SECOND;
+    assert_eq!(due(&engine, start + 22 * SECOND), Some(second));
+    query(&mut engine, second);
+    engine.observe_evaluation(&reading(None, true));
+    assert_eq!(
+        engine.observe_time(second, || panic!("still pending")),
+        NoOp
+    );
+    engine.complete_activity_query(second);
+    assert_eq!(due(&engine, second), Some(second));
+    assert_eq!(engine.observe_time(second, || true), BlankNow);
 }
 
 #[test]
@@ -154,7 +180,7 @@ fn native_loss_suspends_queries_and_blanking_but_not_accepted_input_or_power_off
     assert_eq!(engine.observe_time(start + 12 * SECOND, || panic!()), NoOp);
     engine.observe_evaluation(&reading(None, false));
     let expiry = input + 10 * SECOND;
-    assert_eq!(due(&engine, input), Some(expiry));
+    assert_eq!(due(&engine, start + 12 * SECOND), Some(expiry));
     assert_eq!(engine.observe_time(expiry, || true), BlankNow);
     engine.complete_blank(true, expiry + SECOND);
     engine.observe_evaluation(&ActivityEvaluation::default());

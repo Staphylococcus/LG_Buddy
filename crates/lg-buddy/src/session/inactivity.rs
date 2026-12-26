@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use super::activity::ActivityEvaluation;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InactivityObservation {
     DesktopActivityObserved,
@@ -30,10 +32,31 @@ enum InactivityPhase {
     TimedPowerOffAttempted,
 }
 
+/// Desired state for the runner to reconcile with the Activity facade.
+/// Start or cancel a query only when `query_pending` changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivityRequests {
+    pub idle_interval: Duration,
+    pub query_pending: bool,
+    pub watch_input_from: Option<Instant>,
+}
+
+enum Deadline {
+    Query,
+    Blank,
+    PowerOff,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InactivityEngine {
     blank_after: Duration,
-    blank_at: Option<Instant>,
+    started_at: Instant,
+    measured_activity: Option<Instant>,
+    native_available: bool,
+    needs_pull: bool,
+    inhibition_blocks: bool,
+    last_query_at: Option<Instant>,
+    query_pending: bool,
     power_off_after: Duration,
     power_off_at: Option<Instant>,
     phase: InactivityPhase,
@@ -59,7 +82,13 @@ impl InactivityEngine {
     ) -> Self {
         Self {
             blank_after,
-            blank_at: Some(started_at + blank_after),
+            started_at,
+            measured_activity: None,
+            native_available: true,
+            needs_pull: false,
+            inhibition_blocks: false,
+            last_query_at: None,
+            query_pending: false,
             power_off_after,
             power_off_at: None,
             phase: InactivityPhase::Unknown,
@@ -86,32 +115,91 @@ impl InactivityEngine {
         started_at: Instant,
     ) -> Self {
         Self {
-            blank_after,
-            blank_at: Some(started_at + blank_after),
-            power_off_after,
             power_off_at: Some(started_at + power_off_after),
             phase: InactivityPhase::Blanked,
             restore_pending: true,
-            session_locked_since: None,
-            lock_activity_floor: None,
-            post_lock_activity_grace_until: None,
-            latest_independent_activity_at: None,
-            activity_floor: None,
+            ..Self::new_with_power_off_after(blank_after, power_off_after, started_at)
         }
     }
 
-    pub fn time_until_action(&self, now: Instant) -> Option<Duration> {
-        match self.phase {
-            InactivityPhase::Unknown | InactivityPhase::Active => self
-                .blank_at
-                .map(|deadline| deadline.saturating_duration_since(now)),
-            InactivityPhase::Blanked => self
-                .power_off_at
-                .map(|deadline| deadline.saturating_duration_since(now)),
-            InactivityPhase::BlankRequested
-            | InactivityPhase::InactiveWithoutEscalation
-            | InactivityPhase::TimedPowerOffAttempted => None,
+    fn awaiting_idle(&self) -> bool {
+        matches!(
+            self.phase,
+            InactivityPhase::Unknown | InactivityPhase::Active
+        )
+    }
+
+    pub fn activity_requests(&self) -> ActivityRequests {
+        ActivityRequests {
+            idle_interval: self.blank_after,
+            query_pending: self.query_pending,
+            watch_input_from: (!self.awaiting_idle()).then(|| {
+                self.activity_floor
+                    .max(self.post_lock_activity_grace_until)
+                    .unwrap_or(self.started_at)
+            }),
         }
+    }
+
+    /// The facade can refine or withdraw its estimate. Only accepted wake
+    /// observations advance the input floor or restore the picture.
+    pub fn observe_evaluation(&mut self, activity: &ActivityEvaluation) {
+        self.measured_activity = activity.latest_activity;
+        self.native_available = activity.native_available;
+        self.needs_pull = activity.needs_pull;
+        if !self.native_available || !self.needs_pull {
+            self.query_pending = false;
+        }
+    }
+
+    /// A change in the maintained gate affects sampling, not activity time.
+    pub fn observe_inhibition(&mut self, blocks_blanking: bool) {
+        self.inhibition_blocks = blocks_blanking;
+        if blocks_blanking {
+            self.query_pending = false;
+        }
+    }
+
+    /// Apply published changes first. Even a failed or unchanged batch
+    /// advances the sampling schedule without manufacturing activity.
+    pub fn complete_activity_query(&mut self, completed_at: Instant) {
+        if self.query_pending {
+            self.query_pending = false;
+            self.last_query_at = Some(completed_at);
+        }
+    }
+
+    fn next_deadline(&self) -> Option<(Instant, Deadline)> {
+        if !self.awaiting_idle() {
+            return self.power_off_at.map(|at| (at, Deadline::PowerOff));
+        }
+        if !self.native_available || self.query_pending {
+            return None;
+        }
+
+        let last_active = self
+            .measured_activity
+            .max(self.activity_floor)
+            .unwrap_or(self.started_at)
+            .max(self.started_at);
+        let blank_at = last_active + self.blank_after;
+        if self.needs_pull && !self.inhibition_blocks {
+            // New input restarts the interval. Otherwise halve the time
+            // remaining after the last reply, leaving expiry to the gate.
+            let from = self.last_query_at.unwrap_or(last_active).max(last_active);
+            let remaining = blank_at.saturating_duration_since(from);
+            let spacing = Duration::from_secs(1).min(self.blank_after / 10);
+            let delay = (remaining / 2).max(spacing);
+            if delay < remaining {
+                return Some((from + delay, Deadline::Query));
+            }
+        }
+        Some((blank_at, Deadline::Blank))
+    }
+
+    pub fn time_until_action(&self, now: Instant) -> Option<Duration> {
+        self.next_deadline()
+            .map(|(at, _)| at.saturating_duration_since(now))
     }
 
     pub fn timed_power_off_pending(&self) -> bool {
@@ -134,17 +222,12 @@ impl InactivityEngine {
         }
         // Refresh ordering even if the TV is already blanked, without changing
         // its phase or power-off deadline.
-        self.activity_floor = self
-            .activity_floor
-            .map_or(Some(observed_at), |floor| Some(floor.max(observed_at)));
-        if !matches!(
-            self.phase,
-            InactivityPhase::Unknown | InactivityPhase::Active
-        ) {
+        self.activity_floor = Some(observed_at);
+        if !self.awaiting_idle() {
             return InactivityDecision::NoOp;
         }
         self.phase = InactivityPhase::BlankRequested;
-        self.blank_at = None;
+        self.query_pending = false;
         InactivityDecision::BlankNow
     }
 
@@ -192,13 +275,7 @@ impl InactivityEngine {
             return InactivityDecision::NoOp;
         }
 
-        let inactive = matches!(
-            self.phase,
-            InactivityPhase::BlankRequested
-                | InactivityPhase::Blanked
-                | InactivityPhase::InactiveWithoutEscalation
-                | InactivityPhase::TimedPowerOffAttempted
-        );
+        let inactive = !self.awaiting_idle();
         if inactive
             && independent_activity
             && self
@@ -217,12 +294,6 @@ impl InactivityEngine {
         }
 
         self.activity_floor = Some(observed_at);
-
-        self.blank_at = Some(
-            self.blank_at
-                .unwrap_or(observed_at)
-                .max(observed_at + self.blank_after),
-        );
 
         match self.phase {
             InactivityPhase::BlankRequested
@@ -250,17 +321,40 @@ impl InactivityEngine {
         }
     }
 
+    /// Recheck ongoing push activity locally at expiry. At a query deadline
+    /// request a fresh reading directly, without refreshing a cached Active.
+    pub fn observe_deadline(
+        &mut self,
+        now: Instant,
+        evaluate: impl FnOnce() -> ActivityEvaluation,
+        can_blank: impl FnOnce() -> bool,
+    ) -> InactivityDecision {
+        if !self.needs_pull
+            && matches!(self.next_deadline(), Some((at, Deadline::Blank)) if at <= now)
+        {
+            self.observe_evaluation(&evaluate());
+        }
+        self.observe_time(now, can_blank)
+    }
+
+    /// Process the current schedule without an Activity facade. The native
+    /// runner uses this entry point until it adopts `observe_deadline`.
     pub fn observe_time(
         &mut self,
         observed_at: Instant,
         can_blank: impl FnOnce() -> bool,
     ) -> InactivityDecision {
-        match self.phase {
-            InactivityPhase::Unknown | InactivityPhase::Active
-                if self
-                    .blank_at
-                    .is_some_and(|deadline| observed_at >= deadline) =>
-            {
+        let Some((_, deadline)) = self.next_deadline().filter(|(at, _)| *at <= observed_at) else {
+            return InactivityDecision::NoOp;
+        };
+        match deadline {
+            Deadline::Query => {
+                self.query_pending = true;
+                // Even if cancelled, the request counts towards the rate cap.
+                self.last_query_at = Some(observed_at);
+                InactivityDecision::NoOp
+            }
+            Deadline::Blank => {
                 if !can_blank() {
                     return InactivityDecision::NoOp;
                 }
@@ -269,16 +363,11 @@ impl InactivityEngine {
                 self.activity_floor = Some(observed_at);
                 InactivityDecision::BlankNow
             }
-            InactivityPhase::Blanked
-                if self
-                    .power_off_at
-                    .is_some_and(|deadline| observed_at >= deadline) =>
-            {
+            Deadline::PowerOff => {
                 self.phase = InactivityPhase::TimedPowerOffAttempted;
                 self.power_off_at = None;
                 InactivityDecision::TimedPowerOffNow
             }
-            _ => InactivityDecision::NoOp,
         }
     }
 
@@ -300,18 +389,12 @@ impl InactivityEngine {
         self.lock_activity_floor = Some(observed_at);
         self.post_lock_activity_grace_until = Some(grace_until);
 
-        if matches!(
-            self.phase,
-            InactivityPhase::BlankRequested
-                | InactivityPhase::Blanked
-                | InactivityPhase::InactiveWithoutEscalation
-                | InactivityPhase::TimedPowerOffAttempted
-        ) {
+        if !self.awaiting_idle() {
             return InactivityDecision::NoOp;
         }
 
         self.phase = InactivityPhase::BlankRequested;
-        self.blank_at = None;
+        self.query_pending = false;
         InactivityDecision::BlankNow
     }
 

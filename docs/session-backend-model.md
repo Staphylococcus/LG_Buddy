@@ -184,6 +184,40 @@ Only a source's transition from `Inhibited` to `Clear` starts the delay,
 using the observation time. Absence, loss and recovery cannot start it.
 The gate leaves the engine's denied deadline intact.
 
+### Inactivity scheduling
+
+[Step 4](https://github.com/Staphylococcus/LG_Buddy/issues/375) adds scheduling
+to `InactivityEngine`. The current runner keeps its existing event path until
+[#376](https://github.com/Staphylococcus/LG_Buddy/issues/376).
+
+The engine takes the Activity evaluation and the Inhibition facade's
+`blocks_blanking()` result separately. A new evaluation replaces the previous
+estimate. Accepted input and eligible provider events retain their original
+times even if a later measurement moves the estimate earlier or removes it.
+Loss of all native sources suspends automatic blanking and measurements.
+
+`time_until_action` reports the next deadline. In push mode,
+`observe_deadline` checks the local Activity evaluation at expiry so ongoing
+activity can keep the screen on. When Activity needs pull and maintained
+inhibition allows blanking, the engine requests a measurement halfway
+through the remaining interval. It skips the local evaluation at that point.
+The minimum spacing is one second or a tenth of the timeout, whichever is
+shorter. For a 300 s timeout, a query at 150 s that reports 100 s idle puts
+the deadline at 350 s and the next query at 250 s.
+
+The runner reconciles `activity_requests()` with the facade. It supplies
+the configured idle interval, starts one batch when `query_pending` becomes
+true and cancels outstanding work when it clears. It applies published
+observations before calling `complete_activity_query` with the reply time.
+Even an unchanged or failed reply advances the schedule. Only `can_blank()`
+authorizes automatic blanking at expiry.
+
+The engine requests independent input from the automatic or DPMS blank
+instant, or from one second after lock. The runner must arrange this watch
+before dispatching the screen action. Measurements alone cannot restore the
+picture or change the power-off countdown. A successful blank starts that
+countdown at completion.
+
 ## Runtime Contract
 
 Native sources publish activity observations with an `EventSource` and original
