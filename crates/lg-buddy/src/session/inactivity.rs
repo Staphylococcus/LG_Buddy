@@ -1129,3 +1129,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod scheduling_tests;
