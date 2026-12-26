@@ -186,8 +186,7 @@ impl InactivityEngine {
         let last_active = self
             .measured_activity
             .max(self.activity_floor)
-            .unwrap_or(self.started_at)
-            .max(self.started_at);
+            .unwrap_or(self.started_at);
         let blank_at = last_active + self.blank_after;
         if self.needs_pull && !self.inhibition_blocks {
             // New input restarts the interval. Otherwise halve the time

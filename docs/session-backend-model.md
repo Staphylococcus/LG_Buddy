@@ -194,6 +194,8 @@ The engine takes the Activity evaluation and the Inhibition facade's
 `blocks_blanking()` result separately. A new evaluation replaces the previous
 estimate. Accepted input and eligible provider events retain their original
 times even if a later measurement moves the estimate earlier or removes it.
+The engine uses monitor startup only when it has no activity timestamp.
+A measurement can place the last activity before startup.
 Loss of all native sources suspends automatic blanking and measurements.
 
 `time_until_action` reports the next deadline. In push mode,

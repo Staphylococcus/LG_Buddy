@@ -54,6 +54,39 @@ fn push_waits_for_expiry_and_ongoing_activity_can_then_refine_to_an_earlier_time
 }
 
 #[test]
+fn startup_is_only_a_fallback_when_a_measurement_predates_the_monitor() {
+    let start = Instant::now() + 60 * SECOND;
+    let mut engine = InactivityEngine::new(300 * SECOND, start);
+    engine.observe_evaluation(&reading(None, true));
+    let sample = start + 150 * SECOND;
+    assert_eq!(due(&engine, start), Some(sample));
+    query(&mut engine, sample);
+
+    // The first reply reports 210 s idle, placing the last input 60 s before startup.
+    let last_input = sample - 210 * SECOND;
+    engine.observe_evaluation(&reading(Some(last_input), true));
+    engine.complete_activity_query(sample, |_| reading(Some(last_input), true));
+    assert_eq!(due(&engine, sample), Some(start + 195 * SECOND));
+
+    let expiry = start + 240 * SECOND;
+    let mut now = sample;
+    loop {
+        let next = due(&engine, now).unwrap();
+        assert!(next > now && next <= expiry);
+        if next == expiry {
+            break;
+        }
+        query(&mut engine, next);
+        engine.complete_activity_query(next, |_| reading(Some(last_input), true));
+        now = next;
+    }
+    assert_eq!(
+        engine.observe_deadline(expiry, || panic!("pull mode"), || true),
+        BlankNow
+    );
+}
+
+#[test]
 fn ignored_inhibition_uses_the_remaining_time_and_new_input_reschedules_it() {
     let start = Instant::now();
     let mut engine = InactivityEngine::new(300 * SECOND, start);
