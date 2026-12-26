@@ -309,6 +309,14 @@
       "qt_minors": [
         "6.11"
       ]
+    },
+    {
+      "version": "6.8.4",
+      "rev": "0fc378024a1bc85c6105a347cba626e2e9051bb6",
+      "sha256": "0x6fv0nwln3nixkb5ymkfyl8gkzwz9mq2nxrvaql4ljdzzf501h6",
+      "qt_minors": [
+        "6.11"
+      ]
     }
   ],
   "kde_environments": {
@@ -457,8 +465,8 @@
       }
     },
     "6.8": {
-      "rev": "9c42318f008b96b166758066274bdc4025d9b0d1",
-      "hash": "sha256-KfPBFI1Su+FRRBlAH+eb+5CRonYckZk4+GzOqFbVm2U="
+      "rev": "f79654bfbeb13b98fdc715c18e77863cb38acada",
+      "hash": "sha256-AoGfcv6AC2A6NwJp12/svJuOr1fIPUPTKANfqCjz8H0="
     }
   }
 }

@@ -123,7 +123,7 @@ also exist in 6.4.0. See upstream's
 [versioned plugin interface](https://github.com/KDE/kwin/blob/v6.4.0/src/plugin.h).
 
 Target **every stable patch release from that floor**, initially on x86_64 to
-match the application bundle. The release-tag snapshot on 2026-11-24 is below.
+match the application bundle. The table covers release tags through 2026-12-25.
 
 | Plasma/KWin series | Exact versions to build (inclusive) | Version count |
 | --- | --- | ---: |
@@ -131,8 +131,8 @@ match the application bundle. The release-tag snapshot on 2026-11-24 is below.
 | 6.5 | 6.5.0 through 6.5.6 | 7 |
 | 6.6 | 6.6.0 through 6.6.7 | 8 |
 | 6.7 | 6.7.0 through 6.7.6 | 7 |
-| 6.8 | 6.8.0 through 6.8.3 | 4 |
-| **Total** | | **33** |
+| 6.8 | 6.8.0 through 6.8.4 | 5 |
+| **Total** | | **34** |
 
 The [KDE KWin release tags](https://github.com/KDE/kwin/tags) define the exact
 versions. Releases below 6.4.0 and development, beta or release-candidate tags
@@ -164,8 +164,8 @@ system-library baseline.
 | 6.5.0 through 6.5.6 | 6.9, 6.10, 6.11 | 21 |
 | 6.6.0 through 6.6.7 | 6.10, 6.11 | 16 |
 | 6.7.0 through 6.7.6 | 6.10, 6.11 | 14 |
-| 6.8.0 through 6.8.3 | 6.11 | 4 |
-| **Total** | | **83** |
+| 6.8.0 through 6.8.4 | 6.11 | 5 |
+| **Total** | | **84** |
 
 Qt patch releases do not normally require separate artifacts: its
 [plugin loader rules](https://doc.qt.io/qt-6/deployment-plugins.html) allow patches
@@ -176,10 +176,10 @@ also requires compatible toolchains, system environments and Qt configurations.
 KWin's private interface and downstream builds still require actual loader tests.
 
 The generated plugins are **31,192 bytes each**, or **6,516–6,608 bytes** when
-individually XZ-compressed. At those measured sizes, 83 artifacts would be about
-**2.47 MiB unpacked or at most 536 KiB individually compressed**, excluding
-metadata/archive overhead. Two system-library baselines would budget 166
-artifacts, about **4.94 MiB unpacked or 1.05 MiB individually compressed**. These
+individually XZ-compressed. At those measured sizes, 84 artifacts would be about
+**2.50 MiB unpacked or at most 543 KiB individually compressed**, excluding
+metadata/archive overhead. Two system-library baselines would budget 168
+artifacts, about **5.00 MiB unpacked or 1.06 MiB individually compressed**. These
 are estimates for the candidate grid, not measured expanded bundles. The count
 is bounded by the chosen versions, architectures and library baselines; arbitrary
 downstream builds use the existing fallback chain. New stable versions extend
@@ -196,8 +196,8 @@ adds a Qt 6.11 variant for KWin 6.7.
 | 6.5 | 6.9.2 | 7 |
 | 6.6 | 6.10.2 | 8 |
 | 6.7 | 6.10.2, 6.11.2 | 14 |
-| 6.8 | 6.11.2 | 4 |
-| **Total** | | **40** |
+| 6.8 | 6.11.2 | 5 |
+| **Total** | | **41** |
 
 The initial 33 variants were built and loaded on 2026-09-13. Their plugin files total
 **1,029,336 bytes (0.98 MiB)**; metadata adds 62,532 bytes. The complete collection
