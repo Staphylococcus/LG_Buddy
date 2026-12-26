@@ -897,3 +897,6 @@ mod tests {
         std::env::remove_var(GNOME_MONITOR_TEST_TIMEOUT_SECS_ENV);
     }
 }
+
+#[cfg(test)]
+mod worker_tests;
