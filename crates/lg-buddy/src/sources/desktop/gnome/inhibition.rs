@@ -1,35 +1,32 @@
-//! GNOME's inhibition capability. It does not depend on Mutter, ScreenSaver,
-//! activity observations, the honoring preference, or TV actions.
+//! SessionManager protocol and the standalone inhibition-only entry point.
+//! The GNOME worker dispatches all signals, including those queued during a read.
 
-use super::super::{AdapterUpdate, SourceId, UpdateSender};
-use crate::inhibition::{InhibitionStatus, PushInhibition};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use super::super::{wait_for_retry, AdapterUpdate};
+use super::GnomeSource;
+use crate::inhibition::{
+    InhibitionEvaluation, InhibitionState, InhibitionStatus, PushInhibition, PushInhibitionAdapter,
+};
+use crate::session_bus::{
+    get_name_owner, name_owner_call, new_session_bus_client, parse_name_owner_changed_signal,
+    BusCall, BusMethodCall, BusReply, BusSignal, BusSignalMatch, BusValue, PendingCall,
+    SessionBusClient, SessionBusError, DBUS_SERVICE_NAME,
+};
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::inhibition::{InhibitionEvaluation, InhibitionState, PushInhibitionAdapter};
-use crate::session_bus::{
-    get_name_owner, new_session_bus_client, parse_name_owner_changed_signal, BusMethodCall,
-    BusSignal, BusSignalMatch, BusValue, SessionBusClient, SessionBusError, DBUS_INTERFACE,
-    DBUS_OBJECT_PATH, DBUS_SERVICE_NAME,
-};
-
-const SERVICE: &str = "org.gnome.SessionManager";
+pub(super) const SERVICE: &str = "org.gnome.SessionManager";
 const PATH: &str = "/org/gnome/SessionManager";
 const IDLE_FLAG: u32 = 8;
-const PROCESS_INTERVAL: Duration = Duration::from_millis(50);
-const DRAIN_INTERVAL: Duration = Duration::from_millis(1);
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+pub(super) const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct GnomeInhibition {
     state: Mutex<InhibitionState>,
-    updates: OnceLock<UpdateSender>,
 }
 
 impl Default for GnomeInhibition {
     fn default() -> Self {
         Self {
-            updates: OnceLock::new(),
             state: Mutex::new(InhibitionState::new("gnome-session-manager")),
         }
     }
@@ -37,15 +34,17 @@ impl Default for GnomeInhibition {
 
 impl PushInhibitionAdapter for GnomeInhibition {
     fn run(&self, stop: &AtomicBool) {
-        while !stop.load(Ordering::SeqCst) {
-            let result = new_session_bus_client()
-                .and_then(|mut bus| self.watch(&mut bus, stop, RECONCILE_INTERVAL));
-            if let Err(error) = result {
-                self.unavailable(error);
-            }
-            super::super::wait_for_retry(stop);
-        }
-        self.unavailable("inhibition monitoring stopped");
+        GnomeSource::new(false, true).run_with(
+            stop,
+            new_session_bus_client,
+            wait_for_retry,
+            Instant::now,
+            |update| self.apply(update),
+        );
+        self.state
+            .lock()
+            .expect("GNOME inhibition state")
+            .unavailable("inhibition monitoring stopped");
     }
 
     fn evaluate(&self) -> InhibitionEvaluation {
@@ -66,114 +65,136 @@ impl PushInhibition for GnomeInhibition {
 }
 
 impl GnomeInhibition {
-    pub(in crate::sources::desktop) fn publish_to(&self, updates: UpdateSender) {
-        assert!(self.updates.set(updates).is_ok());
-    }
-
-    fn publish(&self, at: Instant) {
-        if let Some(updates) = self.updates.get() {
-            let mut update = AdapterUpdate::new(SourceId::Gnome, at);
-            update.inhibition = Some(self.evaluate().diagnostics.status);
-            let _ = updates.send(update);
+    fn apply(&self, update: AdapterUpdate) {
+        let mut state = self.state.lock().expect("GNOME inhibition state");
+        match update.inhibition {
+            Some(InhibitionStatus::Unavailable(reason)) => state.unavailable(reason),
+            Some(InhibitionStatus::Absent) => state.absent(),
+            Some(InhibitionStatus::Clear) => state.observe(false, update.observed_at),
+            Some(InhibitionStatus::Inhibited) => state.observe(true, update.observed_at),
+            None => {}
         }
     }
+}
 
-    fn unavailable(&self, reason: impl std::fmt::Display) {
-        self.state
-            .lock()
-            .expect("GNOME inhibition state")
-            .unavailable(reason);
-        self.publish(Instant::now());
-    }
+pub(super) fn subscriptions() -> [BusSignalMatch<'static>; 2] {
+    ["InhibitorAdded", "InhibitorRemoved"].map(|member| BusSignalMatch {
+        sender: None,
+        path: Some(PATH),
+        interface: Some(SERVICE),
+        member: Some(member),
+    })
+}
 
-    fn watch(
-        &self,
+pub(super) struct SessionManager {
+    owner: String,
+    refresh: Refresh,
+}
+
+enum Refresh {
+    Idle,
+    Reading(PendingCall),
+    Validating(PendingCall, Snapshot),
+    Draining(Snapshot),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Snapshot {
+    pub(super) observed_at: Instant,
+    pub(super) inhibited: bool,
+}
+
+impl SessionManager {
+    pub(super) fn connect(
         bus: &mut impl SessionBusClient,
-        stop: &AtomicBool,
-        reconcile_interval: Duration,
-    ) -> Result<(), SessionBusError> {
-        // Subscribe before discovering/querying, so changes during initial
-        // synchronization remain queued and are reconciled before publication.
-        for member in ["InhibitorAdded", "InhibitorRemoved"] {
-            bus.add_signal_match(BusSignalMatch {
-                sender: None,
-                path: Some(PATH),
-                interface: Some(SERVICE),
-                member: Some(member),
-            })?;
-        }
-        bus.add_signal_match(BusSignalMatch {
-            sender: Some(DBUS_SERVICE_NAME),
-            path: Some(DBUS_OBJECT_PATH),
-            interface: Some(DBUS_INTERFACE),
-            member: Some("NameOwnerChanged"),
-        })?;
-
+    ) -> Result<Option<Self>, SessionBusError> {
         if !bus.name_has_owner(SERVICE)? {
-            self.state.lock().expect("GNOME inhibition state").absent();
-            self.publish(Instant::now());
-            return Ok(());
+            return Ok(None);
         }
-        let owner = get_name_owner(bus, SERVICE)?;
-        self.refresh(bus, &owner, stop)?;
-        let mut last_refresh = Instant::now();
-        while !stop.load(Ordering::SeqCst) {
-            let source_changed = match bus.process(PROCESS_INTERVAL)? {
-                Some(signal) => changed(&signal, &owner)?,
-                None => false,
-            };
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            if source_changed || last_refresh.elapsed() >= reconcile_interval {
-                self.refresh(bus, &owner, stop)?;
-                last_refresh = Instant::now();
-            }
+        Ok(Some(Self {
+            owner: get_name_owner(bus, SERVICE)?,
+            refresh: Refresh::Idle,
+        }))
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        matches!(self.refresh, Refresh::Idle)
+    }
+
+    pub(super) fn pending_call(&self) -> Option<PendingCall> {
+        match self.refresh {
+            Refresh::Reading(call) | Refresh::Validating(call, _) => Some(call),
+            _ => None,
+        }
+    }
+
+    pub(super) fn draining(&self) -> bool {
+        matches!(self.refresh, Refresh::Draining(_))
+    }
+
+    pub(super) fn take_snapshot(&mut self) -> Option<Snapshot> {
+        if let Refresh::Draining(snapshot) = self.refresh {
+            self.refresh = Refresh::Idle;
+            Some(snapshot)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn read(
+        &mut self,
+        bus: &mut impl SessionBusClient,
+        now: &impl Fn() -> Instant,
+    ) -> Result<(), SessionBusError> {
+        let call = BusMethodCall::new(&self.owner, PATH, SERVICE, "IsInhibited")
+            .with_body(vec![BusValue::U32(IDLE_FLAG)]);
+        match bus.start_call(call)? {
+            BusCall::Ready(reply) => self.validate(bus, reply, now())?,
+            BusCall::Pending(call) => self.refresh = Refresh::Reading(call),
         }
         Ok(())
     }
 
-    fn refresh(
-        &self,
+    pub(super) fn reply(
+        &mut self,
         bus: &mut impl SessionBusClient,
-        owner: &str,
-        stop: &AtomicBool,
+        reply: BusReply,
+        at: Instant,
     ) -> Result<(), SessionBusError> {
-        // A refresh keeps the last observation until a valid result replaces it.
-        while !stop.load(Ordering::SeqCst) {
-            let inhibited = bus
-                .call_method(
-                    BusMethodCall::new(owner, PATH, SERVICE, "IsInhibited")
-                        .with_body(vec![BusValue::U32(IDLE_FLAG)]),
-                )?
-                .single_bool()?;
-            let observed_at = Instant::now();
-            if get_name_owner(bus, SERVICE)? != owner {
-                return Err(owner_changed());
-            }
+        match self.refresh {
+            Refresh::Reading(_) => self.validate(bus, reply, at),
+            Refresh::Validating(_, snapshot) => self.confirm(reply, snapshot),
+            _ => unreachable!("only a pending request can receive a reply"),
+        }
+    }
 
-            // Blocking queries may queue signals. A change after the queried
-            // snapshot requires another query, not publication of stale clear.
-            let mut dirty = false;
-            while !stop.load(Ordering::SeqCst) {
-                let Some(signal) = bus.process(DRAIN_INTERVAL)? else {
-                    break;
-                };
-                dirty |= changed(&signal, owner)?;
-            }
-            if stop.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            if !dirty {
-                self.state
-                    .lock()
-                    .expect("GNOME inhibition state")
-                    .observe(inhibited, observed_at);
-                self.publish(observed_at);
-                return Ok(());
-            }
+    fn validate(
+        &mut self,
+        bus: &mut impl SessionBusClient,
+        reply: BusReply,
+        observed_at: Instant,
+    ) -> Result<(), SessionBusError> {
+        let snapshot = Snapshot {
+            observed_at,
+            inhibited: reply.single_bool()?,
+        };
+        match bus.start_call(name_owner_call(SERVICE))? {
+            BusCall::Ready(current) => self.confirm(current, snapshot)?,
+            BusCall::Pending(call) => self.refresh = Refresh::Validating(call, snapshot),
         }
         Ok(())
+    }
+
+    fn confirm(&mut self, current: BusReply, snapshot: Snapshot) -> Result<(), SessionBusError> {
+        if current.single_string()? != self.owner {
+            return Err(owner_changed());
+        }
+        self.refresh = Refresh::Draining(snapshot);
+        Ok(())
+    }
+
+    pub(super) fn needs_refresh(&self, signal: &BusSignal) -> Result<bool, SessionBusError> {
+        changed(signal, &self.owner)
     }
 }
 
@@ -205,10 +226,13 @@ fn changed(signal: &BusSignal, owner: &str) -> Result<bool, SessionBusError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::GNOME_BUS_PROCESS_INTERVAL;
     use super::*;
     use crate::inhibition::InhibitionStatus;
-    use crate::session_bus::BusReply;
+    use crate::session_bus::{BusReply, DBUS_INTERFACE, DBUS_OBJECT_PATH};
+    use std::cell::Cell;
     use std::collections::VecDeque;
+    use std::sync::atomic::Ordering;
 
     const OWNER: &str = ":1.42";
 
@@ -223,6 +247,7 @@ mod tests {
         queries: Vec<InhibitionEvaluation>,
         stop_on_query: bool,
         polls_before_stop: usize,
+        clock: std::rc::Rc<Cell<Instant>>,
     }
 
     impl<'a> FakeBus<'a> {
@@ -238,11 +263,26 @@ mod tests {
                 queries: Vec::new(),
                 stop_on_query: false,
                 polls_before_stop: 1,
+                clock: std::rc::Rc::new(Cell::new(Instant::now())),
             }
+        }
+
+        fn run(&mut self) {
+            let stop = self.stop;
+            let adapter = self.adapter;
+            let time = self.clock.clone();
+            let mut bus = Some(self);
+            GnomeSource::new(false, true).run_with(
+                stop,
+                || Ok(bus.take().unwrap()),
+                |_| panic!("unexpected disconnect"),
+                || time.get(),
+                |update| adapter.apply(update),
+            );
         }
     }
 
-    impl SessionBusClient for FakeBus<'_> {
+    impl SessionBusClient for &mut FakeBus<'_> {
         fn name_has_owner(&mut self, name: &str) -> Result<bool, SessionBusError> {
             assert_eq!(
                 name, SERVICE,
@@ -273,13 +313,21 @@ mod tests {
                         .expect("unexpected query")
                         .map(|value| BusReply::new(vec![BusValue::Bool(value)]))
                 }
-                "GetNameOwner" => Ok(BusReply::new(vec![BusValue::String(self.owner.into())])),
+                "GetNameOwner" => {
+                    let owner = if self.queries.is_empty() {
+                        OWNER
+                    } else {
+                        self.owner
+                    };
+                    Ok(BusReply::new(vec![BusValue::String(owner.into())]))
+                }
                 member => panic!("unexpected method: {member}"),
             }
         }
 
         fn process(&mut self, timeout: Duration) -> Result<Option<BusSignal>, SessionBusError> {
-            if timeout == PROCESS_INTERVAL && self.signals.is_empty() {
+            if timeout == GNOME_BUS_PROCESS_INTERVAL && self.signals.is_empty() {
+                self.clock.set(self.clock.get() + RECONCILE_INTERVAL);
                 self.polls_before_stop -= 1;
                 if self.polls_before_stop == 0 {
                     self.stop.store(true, Ordering::SeqCst);
@@ -310,7 +358,7 @@ mod tests {
         let adapter = GnomeInhibition::default();
         let stop = AtomicBool::new(false);
         let mut bus = FakeBus::new(&adapter, &stop, &[true]);
-        adapter.watch(&mut bus, &stop, RECONCILE_INTERVAL).unwrap();
+        bus.run();
         assert_eq!(bus.queries.len(), 1);
         assert_eq!(
             adapter.evaluate().diagnostics.status,
@@ -326,7 +374,7 @@ mod tests {
         // The source changes without sending any notification.
         let mut bus = FakeBus::new(&adapter, &stop, &[false, true, false]);
         bus.polls_before_stop = 3;
-        adapter.watch(&mut bus, &stop, Duration::ZERO).unwrap();
+        bus.run();
         assert_eq!(bus.queries.len(), 3);
         assert!(bus.queries[0].allowed);
         assert_eq!(bus.queries[1].diagnostics.status, InhibitionStatus::Clear);
@@ -348,7 +396,7 @@ mod tests {
         let before = adapter.evaluate();
         bus.signals
             .extend([Some(inhibitor_changed(OWNER, "InhibitorAdded")), None]);
-        adapter.refresh(&mut bus, OWNER, &stop).unwrap();
+        bus.run();
         assert_eq!(bus.queries, [before.clone(), before]);
         assert_eq!(
             adapter.evaluate().diagnostics.status,
@@ -369,7 +417,7 @@ mod tests {
             let before = adapter.evaluate();
             let stop = AtomicBool::new(false);
             let mut bus = FakeBus::new(&adapter, &stop, &[!inhibited]);
-            adapter.refresh(&mut bus, OWNER, &stop).unwrap();
+            bus.run();
             assert_eq!(bus.queries, [before]);
             assert_eq!(adapter.evaluate().allowed, inhibited);
         }
@@ -380,14 +428,14 @@ mod tests {
         let adapter = GnomeInhibition::default();
         let stop = AtomicBool::new(false);
         let mut bus = FakeBus::new(&adapter, &stop, &[true, true, false, false]);
-        for _ in 0..2 {
-            adapter.refresh(&mut bus, OWNER, &stop).unwrap();
-            assert!(!adapter.evaluate().allowed);
-            assert_eq!(adapter.evaluate().diagnostics.last_release_at, None);
+        bus.polls_before_stop = 4;
+        bus.run();
+        assert_eq!(bus.queries.len(), 4);
+        for before in &bus.queries[1..3] {
+            assert!(!before.allowed);
+            assert_eq!(before.diagnostics.last_release_at, None);
         }
-        adapter.refresh(&mut bus, OWNER, &stop).unwrap();
-        let release = adapter.evaluate().diagnostics.last_release_at.unwrap();
-        adapter.refresh(&mut bus, OWNER, &stop).unwrap();
+        let release = bus.queries[3].diagnostics.last_release_at.unwrap();
         assert!(adapter.evaluate().allowed);
         assert_eq!(
             adapter.evaluate().diagnostics.last_release_at,
@@ -401,15 +449,17 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut bus = FakeBus::new(&adapter, &stop, &[]);
         bus.present = false;
-        adapter.watch(&mut bus, &stop, RECONCILE_INTERVAL).unwrap();
+        bus.run();
         assert!(adapter.evaluate().allowed);
         assert_eq!(
             adapter.evaluate().diagnostics.status,
             InhibitionStatus::Absent
         );
         adapter.state.lock().unwrap().observe(true, Instant::now());
-        bus.subscriptions = 0;
-        adapter.watch(&mut bus, &stop, RECONCILE_INTERVAL).unwrap();
+        stop.store(false, Ordering::SeqCst);
+        let mut bus = FakeBus::new(&adapter, &stop, &[]);
+        bus.present = false;
+        bus.run();
         assert!(adapter.evaluate().allowed);
         assert_eq!(adapter.evaluate().diagnostics.last_release_at, None);
     }
@@ -439,7 +489,7 @@ mod tests {
             Some(owner_change("", OWNER)),
             None,
         ]);
-        adapter.watch(&mut bus, &stop, RECONCILE_INTERVAL).unwrap();
+        bus.run();
         assert_eq!(bus.queries.len(), 1);
         assert_eq!(
             adapter.evaluate().diagnostics.status,
@@ -454,7 +504,11 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut bus = FakeBus::new(&adapter, &stop, &[true]);
         bus.owner = ":1.43";
-        assert!(adapter.refresh(&mut bus, OWNER, &stop).is_err());
+        bus.run();
+        assert!(matches!(
+            adapter.evaluate().diagnostics.status,
+            InhibitionStatus::Unavailable(_)
+        ));
         assert!(adapter.evaluate().allowed);
         assert_eq!(adapter.evaluate().diagnostics.observed_at, None);
     }
@@ -466,11 +520,16 @@ mod tests {
         let mut bus = FakeBus::new(&adapter, &stop, &[]);
         bus.replies
             .push_back(Err(SessionBusError::Transport("read failed".into())));
-        assert!(adapter.refresh(&mut bus, OWNER, &stop).is_err());
+        bus.run();
+        assert!(matches!(
+            adapter.evaluate().diagnostics.status,
+            InhibitionStatus::Unavailable(_)
+        ));
         assert!(adapter.evaluate().allowed);
-        bus.replies.push_back(Ok(true));
+        stop.store(false, Ordering::SeqCst);
+        let mut bus = FakeBus::new(&adapter, &stop, &[true]);
         bus.stop_on_query = true;
-        adapter.refresh(&mut bus, OWNER, &stop).unwrap();
+        bus.run();
         assert!(adapter.evaluate().allowed);
         assert_eq!(adapter.evaluate().diagnostics.observed_at, None);
     }

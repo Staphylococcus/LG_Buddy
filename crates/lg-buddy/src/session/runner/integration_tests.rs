@@ -97,6 +97,7 @@ impl SourceAdapter for FakeSource {
 struct Screen {
     off: Vec<RuntimeEvent>,
     on: Vec<RuntimeEvent>,
+    restore: Option<Box<dyn Fn(RuntimeEvent)>>,
     blocked: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     during_restore: Option<(UpdateSender, AdapterUpdate)>,
     stalled: bool,
@@ -117,6 +118,9 @@ impl SessionActionExecutor for Screen {
     }
     fn screen_on(&mut self, event: RuntimeEvent) -> Result<String, RunError> {
         self.on.push(event);
+        if let Some(restore) = &self.restore {
+            restore(event);
+        }
         if let Some((sender, update)) = self.during_restore.take() {
             sender.send(update).unwrap();
         }
@@ -332,6 +336,102 @@ fn check_lock_grace_with_backlog(occupied: usize) {
         Some(Duration::from_secs(9))
     );
     assert_eq!(*f.probes[0].watch.lock().unwrap(), None);
+}
+
+#[test]
+fn saturated_queue_preserves_aggressive_restore_across_mutter_replacement() {
+    use crate::config::{MacAddress, ScreenRestorePolicy};
+    use crate::events::RuntimeEventKind;
+    use crate::screen::{run_screen_on_with_event, ScreenOnDeps};
+    use crate::sources::desktop::gnome::worker_tests::wakes_across_mutter_replacement;
+    use crate::tv::test_support::FakeTvClient;
+
+    struct NoFallback;
+    impl crate::wol::WakeOnLanSender for NoFallback {
+        fn send_magic_packet(&self, _: &MacAddress) -> Result<(), crate::wol::WakeOnLanError> {
+            panic!("direct unblank should succeed")
+        }
+    }
+
+    // Compare the same wake sequence before and after repeated compaction.
+    // At equal timestamps, the watch change still separates the two bursts.
+    let tick = Duration::from_millis(10);
+    for (refreshes, step) in [
+        (0, tick),
+        (native::QUEUE_SIZE, tick),
+        (native::QUEUE_SIZE, Duration::ZERO),
+    ] {
+        let mut f = Fixture::with_sources(ScreenBackend::Gnome, &[SourceId::Gnome]);
+        let mut config = honoring_config();
+        config.screen_restore_policy = ScreenRestorePolicy::Aggressive;
+        let marker = ScreenOwnershipMarker::new(
+            std::env::temp_dir().join(format!("lg-buddy-no-marker-{}", std::process::id())),
+        );
+        assert!(!marker.exists());
+        let tv = FakeTvClient::new("aggressive-restore");
+        tv.set_screen_on(false);
+        let client = tv.clone();
+        f.dispatcher.executor.restore = Some(Box::new(move |event| {
+            run_screen_on_with_event(
+                &mut io::sink(),
+                &config,
+                &marker,
+                ScreenOnDeps {
+                    tv_client: &client,
+                    wol_sender: &NoFallback,
+                    sleeper: &crate::screen::ThreadSleeper,
+                    phase_provider: &mut crate::runtime_phase::NoopRuntimePhaseProvider,
+                    lifecycle_status: &crate::screen::NoopSystemLifecycleStatusProvider,
+                },
+                event,
+            )
+            .unwrap();
+        }));
+
+        // Initial watch readiness and IsInhibited fill the final two FIFO slots.
+        for _ in 0..native::QUEUE_SIZE - 2 {
+            f.runner
+                .sender
+                .send(RunnerMessage::Diagnostic("busy".into()))
+                .unwrap();
+        }
+        let events = wakes_across_mutter_replacement(refreshes, step);
+        let [_, _, first, loss, ready, input, last, ..] = events.as_slice() else {
+            panic!("missing worker updates");
+        };
+        assert_eq!(first.wake, Some(WakeEvent::WakeRequested));
+        assert!(matches!(
+            loss.activity,
+            Some(ActivityObservation::Unavailable(_))
+        ));
+        assert!(matches!(
+            ready.activity,
+            Some(ActivityObservation::Available { .. })
+        ));
+        assert_eq!(input.wake, Some(WakeEvent::IndependentInput));
+        assert_eq!(last.wake, Some(WakeEvent::WakeRequested));
+        let latest = last.observed_at;
+        let now = events.last().unwrap().observed_at;
+        for update in events {
+            f.updates.send(update).unwrap();
+        }
+        f.runner
+            .process_ready(&mut io::sink(), &mut f.dispatcher, || now)
+            .unwrap();
+        assert_eq!(
+            f.dispatcher.executor.on,
+            [RuntimeEvent::new(
+                EventSource::DesktopSession,
+                RuntimeEventKind::ScreenWakeRequested,
+            )],
+            "refreshes={refreshes}, step={step:?}"
+        );
+        assert!(tv.state_snapshot().screen_on);
+        assert_eq!(
+            f.runner.engine.time_until_action(now),
+            Some(latest + TIMEOUT - now)
+        );
+    }
 }
 
 #[test]
@@ -766,7 +866,7 @@ fn overlapping_sources_preserve_times_and_do_not_overwrite_newer_input() {
     ] {
         sender.send(RunnerMessage::Update(update)).unwrap();
     }
-    let RunnerMessage::DesktopWakes(batch) = receiver.try_recv().unwrap() else {
+    let RunnerMessage::DesktopBatch(batch) = receiver.try_recv().unwrap() else {
         panic!("expected a wake batch")
     };
     let wakes = batch.take();
@@ -894,4 +994,177 @@ fn cancel_during_queue_wait_discards_clear_before_inhibition_reconciliation() {
     assert_eq!(verdict.release_not_before, None);
     assert!(verdict.can_blank);
     assert_eq!(f.dispatcher.executor.off.len(), 2);
+}
+
+#[test]
+fn shared_gnome_worker_rearms_across_inhibition_changes_with_all_slots_full() {
+    use crate::sources::desktop::gnome::worker_tests::through_lock_grace;
+    let mut f = Fixture::new(ScreenBackend::Gnome);
+    let (started, blocked) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    f.dispatcher.executor.blocked = Some((started, wait));
+    let sender = f.runner.sender.clone();
+    let updates = f.updates.clone();
+    let start = f.start;
+    let (locked, queued) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut wakes = Vec::new();
+            through_lock_grace(start, |update| {
+                let initial = update.activity.is_some();
+                if update.wake == Some(WakeEvent::IndependentInput) {
+                    wakes.push(update.observed_at - start);
+                }
+                updates.send(update).unwrap();
+                if initial {
+                    sender
+                        .send(RunnerMessage::SessionEvent {
+                            event: SessionEvent::Lock,
+                            source: EventSource::LinuxLogind,
+                            observed_at: start,
+                        })
+                        .unwrap();
+                    locked.send(()).unwrap();
+                    blocked.recv().unwrap();
+                    for i in 0..native::QUEUE_SIZE {
+                        sender
+                            .send(RunnerMessage::Diagnostic(format!("slot {i}")))
+                            .unwrap();
+                    }
+                }
+            });
+            let _ = resume.send(());
+            assert_eq!(
+                wakes,
+                [Duration::from_millis(40), Duration::from_millis(1670)]
+            );
+        });
+        queued.recv().unwrap();
+        f.flush(2);
+    });
+    assert!(
+        !f.dispatcher.executor.stalled,
+        "worker blocked before rearming Mutter"
+    );
+    assert_eq!(f.dispatcher.executor.on.len(), 1);
+    let gate = f.runner.inhibition.as_ref().unwrap().maintained();
+    assert!(gate.allowed);
+    assert_eq!(
+        gate.contributions[0].diagnostics.last_release_at,
+        Some(start + Duration::from_millis(50))
+    );
+    assert_eq!(
+        f.runner.engine.time_until_action(f.at(2)),
+        Some(Duration::from_millis(9670))
+    );
+}
+
+#[test]
+fn mutter_input_inside_lock_grace_while_is_inhibited_is_pending_does_not_restore() {
+    use crate::sources::desktop::gnome::worker_tests::input_during_refresh;
+    let mut f = Fixture::new(ScreenBackend::Gnome);
+    let start = f.start;
+    let mut wake_times = Vec::new();
+    input_during_refresh(start, |update| {
+        let at = update.observed_at;
+        let initial = update.activity.is_some();
+        if update.wake == Some(WakeEvent::IndependentInput) {
+            wake_times.push(at - start);
+        }
+        f.updates.send(update).unwrap();
+        if initial {
+            f.runner
+                .sender
+                .send(RunnerMessage::SessionEvent {
+                    event: SessionEvent::Lock,
+                    source: EventSource::LinuxLogind,
+                    observed_at: start,
+                })
+                .unwrap();
+        }
+        f.runner
+            .process_ready(&mut io::sink(), &mut f.dispatcher, || at)
+            .unwrap();
+        if wake_times.len() < 2 {
+            assert!(f.dispatcher.executor.on.is_empty());
+            assert!(f.runner.engine.timed_power_off_pending());
+        }
+    });
+    assert_eq!(
+        wake_times,
+        [Duration::from_millis(800), Duration::from_millis(1300)]
+    );
+    let gate = f.runner.inhibition.as_ref().unwrap().maintained();
+    assert_eq!(
+        gate.contributions[0].diagnostics.last_release_at,
+        Some(start + Duration::from_millis(1200))
+    );
+    assert_eq!(f.dispatcher.executor.on.len(), 1);
+    assert!(!f.runner.engine.timed_power_off_pending());
+}
+
+#[test]
+fn reconnect_reconciles_inhibition_at_the_idle_deadline_while_mutter_is_pending() {
+    use crate::sources::desktop::gnome::worker_tests::reconnect_with_pending_watch;
+    let mut f = Fixture::with_sources(ScreenBackend::Auto, &[SourceId::Gnome, SourceId::Wayland]);
+    let mut checked = false;
+    let mut disconnected = false;
+    reconnect_with_pending_watch(f.start, |update| {
+        let at = update.observed_at;
+        let lost = matches!(update.inhibition, Some(InhibitionStatus::Unavailable(_)));
+        let reconciled = disconnected && update.inhibition == Some(InhibitionStatus::Inhibited);
+        f.updates.send(update).unwrap();
+        f.runner
+            .process_ready(&mut io::sink(), &mut f.dispatcher, || at)
+            .unwrap();
+        if lost {
+            disconnected = true;
+            assert!(!f.runner.inhibition.as_ref().unwrap().blocks_blanking());
+        }
+        if reconciled {
+            // Wayland still permits an automatic blanking attempt.
+            assert!(f.runner.activity.evaluate(f.at(10)).native_available);
+            f.flush(10);
+            let gate = f.runner.inhibition.as_ref().unwrap();
+            let verdict = gate.diagnostics().expect("checked the idle deadline");
+            assert_eq!(verdict.evaluated_at, f.at(10));
+            assert!(!verdict.can_blank);
+            assert!(gate.blocks_blanking());
+            checked = true;
+        }
+    });
+    assert!(checked);
+    assert!(f.dispatcher.executor.off.is_empty());
+}
+
+#[test]
+fn gnome_only_resumes_blanking_before_session_manager_answers_on_reconnect() {
+    use crate::sources::desktop::gnome::worker_tests::reconnect_with_pending_inhibition;
+    let mut f = Fixture::with_sources(ScreenBackend::Gnome, &[SourceId::Gnome]);
+    let mut config = honoring_config();
+    config.screen_honor_idle_inhibitors = crate::config::ScreenHonorIdleInhibitorsPolicy::Disabled;
+    f.runner
+        .inhibition
+        .as_mut()
+        .unwrap()
+        .configure(&config, TIMEOUT);
+    let mut lost = false;
+    reconnect_with_pending_inhibition(f.start, |update| {
+        let at = update.observed_at;
+        let recovered =
+            lost && matches!(update.activity, Some(ActivityObservation::Available { .. }));
+        lost |= matches!(update.activity, Some(ActivityObservation::Unavailable(_)));
+        f.updates.send(update).unwrap();
+        f.runner
+            .process_ready(&mut io::sink(), &mut f.dispatcher, || at)
+            .unwrap();
+        if recovered {
+            assert!(f.runner.activity.evaluate(at).native_available);
+            assert!(f.dispatcher.executor.off.is_empty());
+            f.flush(10);
+            assert_eq!(f.dispatcher.executor.off.len(), 1);
+        }
+    });
+    assert_eq!(f.dispatcher.executor.off.len(), 1);
+    assert!(!f.runner.inhibition.as_ref().unwrap().maintained().allowed);
 }

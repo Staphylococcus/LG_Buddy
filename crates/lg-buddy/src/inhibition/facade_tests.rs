@@ -651,3 +651,47 @@ fn failure_is_neutral_cancellation_has_no_verdict_and_both_break_continuity() {
         assert_eq!(gate.diagnostics().unwrap().release_not_before, None);
     }
 }
+
+#[test]
+fn compacted_push_history_preserves_real_releases_and_recoveries() {
+    let now = Instant::now();
+    let config = config(true);
+    let pending = |prefix: &AdapterUpdate| {
+        let (power, calls) = pull();
+        let mut gate =
+            Inhibition::from_capabilities(&config, DELAY, [(Gnome, push()), (PowerDevil, power)]);
+        gate.apply(prefix);
+        assert!(!gate.can_blank(now));
+        (gate, calls.try_recv().unwrap())
+    };
+    let statuses = [Clear, Inhibited, Absent, Unavailable("disconnected".into())];
+    // Try every five-reading suffix on either side of an existing inhibition.
+    // Hold on to the middle observation as if it also reported availability.
+    for previous in [Clear, Inhibited] {
+        for mut sequence in 0..statuses.len().pow(5) {
+            let prefix = update(Gnome, now, previous.clone());
+            let readings: [AdapterUpdate; 5] = std::array::from_fn(|i| {
+                let status = statuses[sequence % statuses.len()].clone();
+                sequence /= statuses.len();
+                update(Gnome, now + SECOND * (i as u32 + 1), status)
+            });
+            let mut keep = [false, false, true, false, false];
+            Inhibition::retain_push_history(&readings, &mut keep);
+            assert!(keep[2]);
+            let (mut full, original) = pending(&prefix);
+            let (mut compact, replay) = pending(&prefix);
+            for (reading, retain) in readings.iter().zip(keep) {
+                full.apply(reading);
+                if retain {
+                    compact.apply(reading);
+                }
+            }
+            assert_eq!(compact.maintained(), full.maintained(), "{readings:?}");
+            assert_eq!(
+                replay.is_cancelled(),
+                original.is_cancelled(),
+                "{readings:?}"
+            );
+        }
+    }
+}

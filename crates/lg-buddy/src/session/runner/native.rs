@@ -11,32 +11,93 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 pub(super) const QUEUE_SIZE: usize = 64;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Keep the latest wake per desktop source and kind.
-pub(super) struct WakeBatch(Vec<AdapterUpdate>);
+/// Adjacent wakes share a batch. When the FIFO fills, the same reserved
+/// space accepts GNOME push changes so the worker can still rearm Mutter.
+pub(super) struct DesktopBatch(Vec<AdapterUpdate>);
 
-impl WakeBatch {
-    fn merge(&mut self, update: AdapterUpdate) {
-        if let Some(previous) = self
-            .0
-            .iter_mut()
-            .find(|old| old.source == update.source && old.wake == update.wake)
-        {
-            previous.observed_at = previous.observed_at.max(update.observed_at);
-        } else {
-            self.0.push(update);
+impl DesktopBatch {
+    fn push(&mut self, update: AdapterUpdate) {
+        if ActivityContributions::can_coalesce(&update) {
+            // A state change ends a wake burst. Never move a later input
+            // ahead of a snapshot or overwrite an earlier combined update.
+            if let Some(previous) = self
+                .0
+                .iter_mut()
+                .rev()
+                .take_while(|old| ActivityContributions::can_coalesce(old))
+                .find(|old| old.source == update.source && old.wake == update.wake)
+            {
+                previous.observed_at = previous.observed_at.max(update.observed_at);
+                return;
+            }
         }
+        if self.0.len() == QUEUE_SIZE {
+            self.compact();
+        }
+        self.0.push(update);
+    }
+
+    fn compact(&mut self) {
+        // Only GNOME pushes and standalone desktop wakes can share this
+        // tail. Retain whole observations, in arrival order, across bursts.
+        let mut keep = [false; QUEUE_SIZE];
+
+        // The first wake can trigger a restore. Keep its whole burst so take()
+        // sorts the same events, and keep the change that ends it so later
+        // wakes cannot merge into it, even across repeated compactions.
+        for (i, update) in self
+            .0
+            .iter()
+            .enumerate()
+            .skip_while(|(_, u)| u.wake.is_none())
+        {
+            keep[i] = true;
+            if !ActivityContributions::can_coalesce(update) {
+                break;
+            }
+        }
+
+        // At most six standalone wakes above, plus six latest wake keys,
+        // one boundary, two availability states and five inhibition entries.
+        // Even with two predecessors per retained Clear, this needs <= 48 slots.
+        let mut wakes = BTreeMap::new();
+        let mut availability = [None; 2];
+        for (i, update) in self.0.iter().enumerate() {
+            if let Some(kind) = update.wake {
+                let latest = wakes.entry((update.source, kind)).or_insert(i);
+                if update.observed_at >= self.0[*latest].observed_at {
+                    *latest = i;
+                }
+            }
+            if let Some(status) = &update.activity {
+                let available = matches!(status, ActivityObservation::Available { .. });
+                availability[available as usize] = Some(i);
+            }
+        }
+        for i in wakes
+            .into_values()
+            .chain(availability.into_iter().flatten())
+        {
+            keep[i] = true;
+        }
+        Inhibition::retain_push_history(&self.0, &mut keep);
+        let mut retain = keep.into_iter();
+        self.0.retain(|_| retain.next().unwrap());
+        debug_assert!(self.0.len() < QUEUE_SIZE);
     }
 
     pub(super) fn take(mut self) -> Vec<AdapterUpdate> {
-        self.0
-            .sort_by_key(|update| (update.observed_at, update.source, update.wake));
+        for wakes in self
+            .0
+            .split_mut(|update| !ActivityContributions::can_coalesce(update))
+        {
+            wakes.sort_by_key(|update| (update.observed_at, update.source, update.wake));
+        }
         self.0
     }
 }
 
-/// One FIFO with room for QUEUE_SIZE messages plus a trailing wake batch.
-/// Only a desktop wake can append past the limit. Further wakes merge into
-/// that same batch until the consumer makes room for another message.
+/// One FIFO with QUEUE_SIZE ordinary slots and a bounded desktop tail.
 struct RunnerQueue {
     messages: Mutex<Option<VecDeque<RunnerMessage>>>,
     ready: Condvar,
@@ -68,11 +129,9 @@ impl RunnerSender {
         rx
     }
 
-    fn lock_queue(&self, wake: bool) -> MutexGuard<'_, Option<VecDeque<RunnerMessage>>> {
+    fn lock_queue(&self, desktop_push: bool) -> MutexGuard<'_, Option<VecDeque<RunnerMessage>>> {
         let mut state = self.0.messages.lock().expect("runner queue");
-        if !wake {
-            // Waiting for ordinary capacity releases the lock, so even a
-            // blocked producer cannot keep Mutter from rearming.
+        if !desktop_push {
             state = self
                 .0
                 .space
@@ -97,18 +156,24 @@ impl RunnerSender {
         &self,
         message: RunnerMessage,
     ) -> Result<(), mpsc::SendError<RunnerMessage>> {
-        let wake = matches!(&message, RunnerMessage::Update(update) if ActivityContributions::can_coalesce(update));
-        let mut state = self.lock_queue(wake);
+        let (wake, gnome_push) = match &message {
+            RunnerMessage::Update(update) => (
+                ActivityContributions::can_coalesce(update),
+                update.source == SourceId::Gnome && update.pull.is_none(),
+            ),
+            _ => (false, false),
+        };
+        let mut state = self.lock_queue(wake || gnome_push);
         let Some(queue) = state.as_mut() else {
             return Err(mpsc::SendError(message));
         };
         match message {
-            RunnerMessage::Update(update) if wake => {
-                if let Some(RunnerMessage::DesktopWakes(batch)) = queue.back_mut() {
-                    batch.merge(update);
+            RunnerMessage::Update(update) if wake || (gnome_push && queue.len() >= QUEUE_SIZE) => {
+                if let Some(RunnerMessage::DesktopBatch(batch)) = queue.back_mut() {
+                    batch.push(update);
                     return Ok(());
                 }
-                queue.push_back(RunnerMessage::DesktopWakes(WakeBatch(vec![update])));
+                queue.push_back(RunnerMessage::DesktopBatch(DesktopBatch(vec![update])));
             }
             other => queue.push_back(other),
         }
@@ -414,7 +479,7 @@ impl NativeRunner {
         message: RunnerMessage,
     ) -> Result<bool, SessionRunnerError> {
         match message {
-            RunnerMessage::DesktopWakes(batch) => {
+            RunnerMessage::DesktopBatch(batch) => {
                 for update in batch.take() {
                     self.apply(writer, dispatcher, update)?;
                 }

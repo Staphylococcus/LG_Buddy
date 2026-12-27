@@ -74,9 +74,9 @@ These are the semantic events the runtime should reason about.
 The [native runner](../crates/lg-buddy/src/session/runner/native.rs) uses
 the [source contracts](https://github.com/Staphylococcus/LG_Buddy/issues/372)
 for activity and inhibition. The table shows the target capabilities. At
-[#376](https://github.com/Staphylococcus/LG_Buddy/issues/376) GNOME still
-uses its existing push watches and separate SessionManager loop. It supplies
-no pull activity handle yet.
+[#377](https://github.com/Staphylococcus/LG_Buddy/issues/377) one GNOME
+worker handles Mutter, ScreenSaver and SessionManager. GNOME still uses
+push activity watches only.
 
 The runner constructs one `SourceAdapter` per source, takes the selected
 capability handles and hands the source to one worker. `run` consumes the
@@ -245,16 +245,21 @@ Explicit `gnome` and `wayland` configurations restrict activity to that source.
 The compatibility `detect-backend` presentation remains until #218; its single
 reported value does not select the automatic runtime's source set.
 
-The runner keeps 64 queue slots and reserves space at the tail for one
-additional batch of desktop wakes. Even when all 64 slots hold earlier
-messages, the first wake can enter the queue while the runner waits for the
-TV. The GNOME adapter can then rearm its one-shot Mutter watch. Wakes share the
-batch and keep the latest timestamp per source and kind. The runner processes
-the batch in timestamp order. A combined update, pull publication, availability
-change, lock, DPMS event or other message ends the batch and keeps its place
-in the queue. The inactivity engine
-decides how each observation affects policy. Overlapping reports do not
-extend a deadline beyond their observation times or repeat a restore.
+The runner keeps 64 ordinary queue slots and reserves one bounded batch at
+the tail. When all slots fill, the batch accepts desktop wakes and GNOME push
+updates. This lets the shared GNOME worker publish an inhibition change and
+rearm Mutter while the runner waits for the TV. Pulls, locks and DPMS events
+keep their ordinary queue positions.
+
+Within each uninterrupted burst of wakes, the runner keeps the latest timestamp
+per source and kind and processes wakes in timestamp order. When the batch
+reaches 64 observations, the runner preserves the first wake burst and the
+change that ends it. This keeps the initial restore decision intact while
+the latest wake timestamps set the idle deadline. The runner retains whole
+updates in arrival order for availability, pending check cancellation and
+inhibition history, including the observations that distinguish release from recovery.
+The inactivity engine decides how each observation affects policy. Overlapping
+reports do not extend a deadline beyond their observation times or repeat a restore.
 The engine retains valid input history across connection failures.
 Connection handles, owner changes and obsolete protocol objects stay private to
 each adapter. Input received during setup is delivered immediately without a
@@ -378,10 +383,10 @@ state, and `evaluate()` returns a Boolean permission with matching diagnostics
 without protocol I/O. `evaluate_push_inhibition()` combines these permissions:
 every contributor must allow blanking, and diagnostics retain each result.
 
-GNOME's capability lives in `sources/desktop/gnome/inhibition.rs` and requires
-only SessionManager. It subscribes before querying `IsInhibited(8)` and refreshes
-that same contribution on `InhibitorAdded`/`InhibitorRemoved`. It validates the
-unique owner and reconciles queued changes before publishing a snapshot.
+GNOME's inhibition capability requires only SessionManager. It subscribes
+before querying `IsInhibited(8)` and refreshes that contribution on
+`InhibitorAdded` and `InhibitorRemoved`. It validates the unique owner and
+reconciles queued changes before publishing a snapshot.
 While connected, it also refreshes after 30 seconds without a successful refresh
 to correct drift when notifications are missed. Event-driven refreshes restart
 that interval. These internal queries update the same maintained contribution;
@@ -487,11 +492,39 @@ Current mapping:
 Notes:
 
 - GNOME activity requires GNOME Shell, `org.gnome.ScreenSaver`, and `org.gnome.Mutter.IdleMonitor`.
-- Activity always uses Mutter's one-shot user-active watches, rearmed after each
-  signal. SessionManager is neither required nor queried by the activity source.
-  Unlike `GetIdletime`, watches do not treat the idle-counter reset on inhibitor
-  release as input. When the Mutter owner disappears or changes, the adapter
-  reacquires its bus subscriptions and watches internally.
+- One GNOME worker collects observations on a single session bus connection.
+  At startup and reconnect, each capability reports its own readiness or
+  failure as soon as the worker observes it. Neither waits for the other.
+- The worker records watch status and validated SessionManager readings with
+  their original timestamps. A pure function derives both contributions from
+  that state. Each update carries only the fields for that observation.
+  Input and provider wakes belong to one event. Later readings never replay them.
+- The worker ignores signals with unsupported bodies and continues processing
+  pending calls. On disconnect, it processes queued watch replies and signals
+  in order without starting new requests, then reports both capabilities
+  unavailable in one update. It retries with fresh subscriptions, owner
+  lookups and a new watch.
+- A service failure affects only its own capability. GNOME activity works
+  without SessionManager. With explicit Wayland activity, the GNOME worker
+  subscribes only to inhibition and owner changes.
+- The worker handles signals, Mutter watch registration and rearming,
+  `IsInhibited` replies and SessionManager owner validation in one event loop.
+  It tracks each request by its D-Bus serial and deadline and timestamps
+  readings as they arrive. During Mutter recovery, the worker continues to
+  reconcile inhibition while it waits for the replacement watch.
+- The worker tracks ScreenSaver ownership for the life of the connection.
+  At the first lookup, the first queued ScreenSaver ownership change identifies
+  the previous owner for earlier wakes. Without a queued change, the lookup
+  supplies that owner. The worker then applies changes in bus order, including
+  across Mutter retries.
+- After owner validation, the worker drains the messages already in the
+  D-Bus queue without waiting for more traffic. An inhibitor change during
+  the read or in that queue triggers a fresh query before publication.
+  Owner replacement drops the old contribution before the worker reads the
+  new owner, so recovery cannot imply a release.
+- The worker rearms Mutter's one-shot user-active watch after each valid
+  signal. Only the current owner and watch ID can report input. A counter
+  reset on inhibitor release supplies no input event.
 - LG Buddy owns the configured timeout value for this backend.
 - LG Buddy owns one inactivity deadline. Desktop, auxiliary, active, and wake
   activity reports reset it; expiry after `screen_idle_timeout` triggers blanking.
@@ -632,10 +665,11 @@ The code split is:
 - `crates/lg-buddy/src/session/gamepad/`
   - desktop-independent auxiliary input discovery and activity observations
 - `crates/lg-buddy/src/sources/desktop/gnome.rs`
-  - GNOME session-bus connection, subscriptions, owner validation, Mutter
-    activity watches, event loop, and observation mapping
+  - Mutter activity watches and ScreenSaver signal validation and mapping
+- `crates/lg-buddy/src/sources/desktop/gnome/worker.rs`
+  - shared bus lifecycle, signal dispatch, reconciliation and publication
 - `crates/lg-buddy/src/sources/desktop/gnome/inhibition.rs`
-  - independent SessionManager inhibition state, subscriptions and recovery
+  - SessionManager subscriptions, owner checks and inhibition snapshots
 - `crates/lg-buddy/src/sources/desktop/wayland.rs`
   - native Wayland registry, seat, idle-notification, and activity mapping
 - `crates/lg-buddy/src/sources/linux/dpms.rs`
