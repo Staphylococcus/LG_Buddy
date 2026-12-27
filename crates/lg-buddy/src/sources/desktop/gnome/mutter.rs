@@ -103,7 +103,7 @@ impl ActivityHandle {
 /// The probe and the worker install the same pair, targeting one unique owner.
 /// The idle watch persists. Only the input watch can be consumed.
 pub(super) struct Watches {
-    owner: String,
+    pub(super) owner: String,
     interval: Duration,
     idle: Option<u32>,
     input: Option<u32>,
@@ -130,9 +130,9 @@ impl Watches {
         })
     }
 
-    fn method(&self, member: &'static str) -> BusMethodCall<'_> {
+    fn method<'a>(owner: &'a str, member: &'static str) -> BusMethodCall<'a> {
         BusMethodCall::new(
-            &self.owner,
+            owner,
             GNOME_IDLE_MONITOR_PATH,
             GNOME_IDLE_MONITOR_INTERFACE,
             member,
@@ -142,26 +142,33 @@ impl Watches {
     pub(super) fn registration(&self) -> Option<BusMethodCall<'_>> {
         if self.idle.is_none() {
             Some(
-                self.method("AddIdleWatch")
+                Self::method(&self.owner, "AddIdleWatch")
                     .with_body(vec![BusValue::U64(self.interval.as_millis() as u64)]),
             )
         } else if self.input.is_none() {
-            Some(self.method("AddUserActiveWatch"))
+            Some(Self::method(&self.owner, "AddUserActiveWatch"))
         } else {
             None
         }
     }
 
-    pub(super) fn accept(
-        &mut self,
+    pub(super) fn registration_id(
         reply: Result<BusReply, SessionBusError>,
-    ) -> Result<(), GnomeSourceError> {
+    ) -> Result<u32, GnomeSourceError> {
         let id = reply.and_then(|r| r.single_u32()).map_err(watch_error)?;
         if id == 0 {
             return Err(GnomeSourceError::Failed(
                 "Mutter returned a zero watch ID".into(),
             ));
         }
+        Ok(id)
+    }
+
+    pub(super) fn accept(
+        &mut self,
+        reply: Result<BusReply, SessionBusError>,
+    ) -> Result<(), GnomeSourceError> {
+        let id = Self::registration_id(reply)?;
         if self.idle.is_none() {
             self.idle = Some(id);
         } else {
@@ -171,14 +178,18 @@ impl Watches {
     }
 
     pub(super) fn idle_time(&self) -> BusMethodCall<'_> {
-        self.method("GetIdletime")
+        Self::method(&self.owner, "GetIdletime")
+    }
+
+    pub(super) fn removal(owner: &str, id: u32) -> BusMethodCall<'_> {
+        Self::method(owner, "RemoveWatch").with_body(vec![BusValue::U32(id)])
     }
 
     pub(super) fn removals(&self) -> impl Iterator<Item = BusMethodCall<'_>> {
-        [self.idle, self.input].into_iter().flatten().map(|id| {
-            self.method("RemoveWatch")
-                .with_body(vec![BusValue::U32(id)])
-        })
+        [self.idle, self.input]
+            .into_iter()
+            .flatten()
+            .map(|id| Self::removal(&self.owner, id))
     }
 
     pub(super) fn observe(
@@ -241,7 +252,7 @@ pub(super) enum Phase {
     Received {
         at: Instant,
         last: Option<Instant>,
-        waiting_for_space: bool,
+        retry_at: Instant,
     },
 }
 
@@ -254,7 +265,7 @@ impl Measurement {
         Phase::Received {
             at,
             last,
-            waiting_for_space: false,
+            retry_at: at,
         }
     }
 }
@@ -321,6 +332,13 @@ impl Activity {
     pub(super) fn pending_read(&self) -> Option<PendingCall> {
         match self.measurement.as_ref()?.phase {
             Phase::Reading(call) => Some(call),
+            _ => None,
+        }
+    }
+
+    pub(super) fn measurement_due(&self) -> Option<Instant> {
+        match self.measurement.as_ref()?.phase {
+            Phase::Received { retry_at, .. } => Some(retry_at),
             _ => None,
         }
     }

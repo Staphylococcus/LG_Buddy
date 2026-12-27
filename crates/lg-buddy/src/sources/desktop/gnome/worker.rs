@@ -174,6 +174,7 @@ struct Connection<'a> {
     state: &'a mut GnomeState,
     handle: Option<&'a ActivityHandle>,
     activity: Capability<Activity>,
+    retired_registrations: Vec<(PendingCall, String)>,
     screen_saver: Option<TrustedScreenSaverSignals>,
     manager: Capability<SessionManager>,
 }
@@ -184,6 +185,7 @@ impl<'a> Connection<'a> {
             state,
             handle: source.activity.as_deref(),
             activity: Capability::new(ACTIVITY_SIGNALS, source.activity.as_ref().map(|_| now)),
+            retired_registrations: Vec::new(),
             screen_saver: None,
             manager: Capability::new(
                 inhibition::subscriptions(),
@@ -256,6 +258,12 @@ impl<'a> Connection<'a> {
         // Losing a well-known name need not close the old owner's connection.
         // Retire its live IDs on that unique owner before setting up a new pair.
         if let Some(activity) = &self.activity.service {
+            // The old owner can still answer an outstanding AddWatch. Keep
+            // that call only for cleanup, independently of the replacement.
+            if let Some(call) = activity.registration {
+                self.retired_registrations
+                    .push((call, activity.watches.owner.clone()));
+            }
             for remove in activity.watches.removals() {
                 let _ = bus.start_call(remove);
             }
@@ -327,13 +335,13 @@ impl<'a> Connection<'a> {
     // normal dispatch, including their observation times. Never wait for traffic.
     fn queued_at_lookup(
         bus: &mut impl SessionBusClient,
-        mut pending: [Option<PendingCall>; 3],
+        pending: &mut [Option<PendingCall>],
         now: &impl Fn() -> Instant,
         screen_saver: &mut TrustedScreenSaverSignals,
     ) -> Result<Vec<(Instant, Option<BusEvent>)>, SessionBusError> {
         let mut queued = Vec::new();
         loop {
-            let event = bus.next_event(Duration::ZERO, &pending)?;
+            let event = bus.next_event(Duration::ZERO, pending)?;
             let at = now();
             let done = match &event {
                 Some(BusEvent::Signal(signal)) => {
@@ -347,7 +355,7 @@ impl<'a> Connection<'a> {
                 Some(BusEvent::Reply(call, _)) => {
                     // A reply (including a timeout) completes the request now,
                     // even though the dispatcher will apply it during replay.
-                    for slot in &mut pending {
+                    for slot in pending.iter_mut() {
                         if slot.as_ref() == Some(call) {
                             *slot = None;
                         }
@@ -373,6 +381,7 @@ impl<'a> Connection<'a> {
     ) -> Result<(), SessionBusError> {
         bus.add_signal_match(OWNER_CHANGES)?;
         let mut queued = std::vec::IntoIter::default();
+        let mut pending = Vec::with_capacity(3);
         while !stop.load(Ordering::Acquire) {
             let awaiting_owner = self.screen_saver.is_none();
             if bus.is_connected() {
@@ -389,41 +398,43 @@ impl<'a> Connection<'a> {
             let sample = activity.and_then(Activity::pending_read);
             let manager = self.manager.service.as_ref().filter(|_| connected);
             let read = manager.and_then(SessionManager::pending_call);
+            pending.clear();
+            pending.extend([watch, read, sample]);
+            pending.extend(
+                self.retired_registrations
+                    .iter()
+                    .map(|(call, _)| Some(*call)),
+            );
             if let (true, Some(screen_saver)) = (awaiting_owner, &mut self.screen_saver) {
-                queued = Self::queued_at_lookup(bus, [watch, read, sample], now, screen_saver)?
-                    .into_iter();
+                queued = Self::queued_at_lookup(bus, &mut pending, now, screen_saver)?.into_iter();
             }
             // After owner validation, consume the existing queue without
             // waiting for new traffic from any of the services.
-            let received = activity.is_some_and(|a| {
-                matches!(
-                    a.measurement,
-                    Some(Measurement {
-                        phase: Phase::Received {
-                            waiting_for_space: false,
-                            ..
-                        },
-                        ..
-                    })
-                )
-            });
-            let timeout = if !connected
-                || manager.is_some_and(SessionManager::draining)
-                || (received && !manager.is_some_and(SessionManager::reconciling_change))
-            {
+            let timeout = if !connected || manager.is_some_and(SessionManager::draining) {
                 Duration::ZERO
             } else {
-                self.handle
+                let at = now();
+                let mut wait = GNOME_BUS_PROCESS_INTERVAL;
+                if let Some(delay) = self
+                    .handle
                     .and_then(ActivityHandle::input_from)
-                    .and_then(|at| at.checked_duration_since(now()))
+                    .and_then(|from| from.checked_duration_since(at))
                     .filter(|d| !d.is_zero())
-                    .map_or(GNOME_BUS_PROCESS_INTERVAL, |delay| {
-                        delay.min(GNOME_BUS_PROCESS_INTERVAL)
-                    })
+                {
+                    wait = wait.min(delay);
+                }
+                // Fresh traffic must not restart the wait for queue space.
+                // At the deadline, drain queued invalidations before retrying.
+                if !manager.is_some_and(SessionManager::reconciling_change) {
+                    if let Some(due) = activity.and_then(Activity::measurement_due) {
+                        wait = wait.min(due.saturating_duration_since(at));
+                    }
+                }
+                wait
             };
             let (at, event) = match queued.next() {
                 Some(queued) => queued,
-                None => match bus.next_event(timeout, &[watch, read, sample]) {
+                None => match bus.next_event(timeout, &pending) {
                     Err(_) if connected && !bus.is_connected() => continue,
                     result => (now(), result?),
                 },
@@ -475,7 +486,18 @@ impl<'a> Connection<'a> {
                         .expect("pending idle measurement");
                     measurement.phase = Measurement::received(at, result);
                 }
-                Some(BusEvent::Reply(..)) => continue,
+                Some(BusEvent::Reply(call, result)) => {
+                    if let Some(index) = self
+                        .retired_registrations
+                        .iter()
+                        .position(|(old, _)| *old == call)
+                    {
+                        let (_, owner) = self.retired_registrations.swap_remove(index);
+                        if let Ok(id) = Watches::registration_id(result) {
+                            let _ = bus.start_call(Watches::removal(&owner, id));
+                        }
+                    }
+                }
                 None => {
                     // Drain queued invalidations before accepting the snapshot.
                     let dirty = self.manager.due.is_some();
@@ -508,7 +530,7 @@ impl<'a> Connection<'a> {
                         .as_ref()
                         .is_some_and(SessionManager::reconciling_change)
                     {
-                        self.commit_measurement(pull_sink);
+                        self.commit_measurement(at, pull_sink);
                     }
                 }
             }
@@ -516,18 +538,13 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    fn commit_measurement(&mut self, sink: Option<&dyn UpdateSink>) {
+    fn commit_measurement(&mut self, now: Instant, sink: Option<&dyn UpdateSink>) {
         let Some(activity) = self.activity.service.as_mut() else {
             return;
         };
         let Some(Measurement {
             request,
-            phase:
-                Phase::Received {
-                    at,
-                    last,
-                    waiting_for_space,
-                },
+            phase: Phase::Received { at, last, retry_at },
         }) = activity.measurement.as_mut()
         else {
             return;
@@ -548,8 +565,7 @@ impl<'a> Connection<'a> {
                     return activity.finish_query(PullOutcome::Failed)
                 }
                 Err(TrySendError::Full(_)) => {
-                    // Use the normal bus wait before retrying instead of spinning.
-                    *waiting_for_space = true;
+                    *retry_at = now + GNOME_BUS_PROCESS_INTERVAL;
                     return;
                 }
             }

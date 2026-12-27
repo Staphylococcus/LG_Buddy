@@ -1001,6 +1001,40 @@ fn gnome_measurement_cancelled_under_saturation_cannot_resurface_on_release() {
 }
 
 #[test]
+fn gnome_retries_a_full_queue_during_continuous_bus_traffic() {
+    use crate::sources::desktop::gnome::worker_tests::measure_during_bus_traffic;
+    let start = Instant::now();
+    let (sender, receiver) = native::RunnerSender::channel();
+    for i in 0..native::QUEUE_SIZE {
+        sender
+            .send(RunnerMessage::Diagnostic(format!("busy {i}")))
+            .unwrap();
+    }
+    let full = sender.observe_space_wait();
+    measure_during_bus_traffic(start, Arc::new(sender), || {
+        assert_eq!(full.try_recv(), Ok(()));
+        for _ in 0..native::QUEUE_SIZE {
+            assert!(matches!(
+                receiver.try_recv(),
+                Some(RunnerMessage::Diagnostic(_))
+            ));
+        }
+    });
+    let Some(RunnerMessage::Update(sample)) = receiver.try_recv() else {
+        panic!("missing measurement");
+    };
+    assert_eq!(sample.observed_at, start + Duration::from_secs(5));
+    assert_eq!(
+        sample.activity,
+        Some(ActivityObservation::Available {
+            state: ActivityState::LastActiveAt(start + Duration::from_secs(4)),
+            mode: ObservationMode::PushWithPull,
+        })
+    );
+    assert!(receiver.try_recv().is_none());
+}
+
+#[test]
 fn gnome_reconciles_inhibition_while_a_measurement_waits_for_space() {
     use crate::session::activity::Activity;
     use crate::sources::desktop::gnome::worker_tests::with_runner_queue;

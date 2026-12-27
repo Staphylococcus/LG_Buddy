@@ -24,6 +24,7 @@ const SESSION: &str = ":1.12";
 enum Step {
     Signal(BusSignal),
     NextInput(u32),
+    NextOwnerChange(u32),
     Quiet,
     Disconnect,
 }
@@ -76,6 +77,7 @@ struct Script {
     mutter: Option<String>,
     manager: Option<String>,
     readings: VecDeque<bool>,
+    idle_ms: Option<u64>,
     events: VecDeque<Step>,
 }
 
@@ -86,6 +88,7 @@ fn script(readings: &[bool], events: impl IntoIterator<Item = Step>) -> Script {
         step_duration: Duration::from_millis(10),
         mutter: Some(MUTTER.into()),
         manager: (!readings.is_empty()).then(|| SESSION.into()),
+        idle_ms: None,
         readings: readings.iter().copied().collect(),
         events: events.into_iter().collect(),
     }
@@ -160,6 +163,9 @@ impl SessionBusClient for Bus<'_> {
                 self.next_watch += 1;
                 BusValue::U32(self.next_watch)
             }
+            "GetIdletime" => {
+                BusValue::U64(self.script.idle_ms.take().expect("unexpected measurement"))
+            }
             "IsInhibited" => {
                 assert_eq!(Some(call.destination), self.script.manager.as_deref());
                 assert_eq!(call.body, [BusValue::U32(8)]);
@@ -178,7 +184,19 @@ impl SessionBusClient for Bus<'_> {
     fn process(&mut self, timeout: Duration) -> Result<Option<BusSignal>, SessionBusError> {
         // A nonblocking drain only sees events already in the queue.
         let step = match self.script.events.front() {
-            Some(Step::NextInput(_)) if timeout.is_zero() => return Ok(None),
+            Some(Step::NextInput(_) | Step::NextOwnerChange(_)) if timeout.is_zero() => {
+                return Ok(None)
+            }
+            Some(Step::NextOwnerChange(id)) => {
+                let delay = Duration::from_millis(10);
+                self.clock.set(self.clock.get() + delay.min(timeout));
+                if timeout < delay {
+                    return Ok(None);
+                }
+                let signal = owner(&format!("org.example.Service{id}"), "", ":1.80");
+                self.script.events.pop_front();
+                Some(signal)
+            }
             Some(Step::NextInput(id)) => {
                 self.clock
                     .set(self.clock.get() + Duration::from_micros(500));
@@ -204,7 +222,7 @@ impl SessionBusClient for Bus<'_> {
                 }
                 Ok(Some(signal))
             }
-            Some(Step::NextInput(_)) => unreachable!(),
+            Some(Step::NextInput(_) | Step::NextOwnerChange(_)) => unreachable!(),
             Some(Step::Quiet) => Ok(None),
             Some(Step::Disconnect) => {
                 self.script.disconnected = true;
@@ -871,6 +889,53 @@ fn with_private_bus(start: Instant, test: impl FnOnce(&mut PrivateSession)) {
     with_prepared_bus(start, None, |_| {}, test);
 }
 
+// The first wake lets the runner free space after a failed publication.
+// Each subsequent owner change arrives during a wait, never during a drain.
+pub(crate) fn measure_during_bus_traffic(
+    start: Instant,
+    updates: UpdateSender,
+    mut open_queue: impl FnMut(),
+) {
+    let source = GnomeSource::new(true, true);
+    source.push_activity().unwrap().set_idle_interval(INTERVAL);
+    let pull = source.pull_activity().unwrap();
+    let (request, done) = PullRequest::new(Arc::default());
+    let mut request = Some(request);
+    let stop = AtomicBool::new(false);
+    let clock = Cell::new(start);
+    let mut steps = vec![Step::Quiet, Step::Quiet, provider(SAVER, "WakeUpScreen")];
+    steps.extend((0..100).map(Step::NextOwnerChange));
+    let mut traffic = script(&[true], steps);
+    traffic.idle_ms = Some(1000);
+    let mut traffic = Some(traffic);
+    source.run_with(
+        &stop,
+        || {
+            Ok(Bus {
+                script: traffic.take().unwrap(),
+                clock: &clock,
+                stop: &stop,
+                next_watch: 0,
+                activity: true,
+                matches: vec![],
+            })
+        },
+        |_| panic!("unexpected retry"),
+        || clock.get(),
+        Some(updates.as_ref()),
+        |update| {
+            if update.inhibition == Some(Inhibited) {
+                clock.set(start + Duration::from_secs(5));
+                pull.query(request.take().unwrap());
+            } else if update.wake == Some(WakeEvent::WakeRequested) {
+                open_queue();
+            }
+        },
+    );
+    // The script stops the worker on exhaustion, without a quiet interval.
+    assert_eq!(done.try_recv(), Ok(PullOutcome::Updated));
+}
+
 pub(crate) fn with_runner_queue(
     start: Instant,
     updates: UpdateSender,
@@ -1337,6 +1402,54 @@ fn disconnect_drains_the_rearm_reply_before_its_watch_firing() {
             session.updates.recv_timeout(Duration::from_secs(5)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+    });
+}
+
+#[test]
+fn late_idle_registration_after_mutter_name_loss_removes_only_the_retired_watch() {
+    with_private_bus(Instant::now(), |s| {
+        let retired = s.next_call("AddIdleWatch");
+        let initial = s.next_call("IsInhibited");
+        s.send(initial.method_return().append1(true));
+        assert_eq!(s.receive().inhibition, Some(Inhibited));
+
+        s.service.release_name(GNOME_IDLE_MONITOR_NAME).unwrap();
+        assert!(matches!(
+            s.receive().activity,
+            Some(ActivityObservation::Unavailable(_))
+        ));
+        s.service
+            .request_name(GNOME_IDLE_MONITOR_NAME, false, false, true)
+            .unwrap();
+        let replacement = s.next_call("AddIdleWatch");
+
+        // The same connection now owes two replies. Only the second ID
+        // belongs to the current pair, even though the unique owner matches.
+        s.send(retired.method_return().append1(61u32));
+        s.send(replacement.method_return().append1(IDLE));
+        let remove = s.next_call("RemoveWatch");
+        assert_eq!(
+            remove.destination().unwrap().to_string(),
+            s.service.unique_name().to_string()
+        );
+        assert_eq!(remove.read1::<u32>().unwrap(), 61);
+        s.send(remove.method_return());
+        let input = s.next_call("AddUserActiveWatch");
+        s.send(input.method_return().append1(7u32));
+        assert_eq!(s.receive().activity, Some(measured(ActivityState::Unknown)));
+        s.clock_ms.store(11000, Ordering::Release);
+        s.fire(61);
+        s.wake_screen();
+        assert_eq!(s.receive().wake, Some(WakeEvent::WakeRequested));
+        s.fire(IDLE);
+        assert_eq!(
+            s.receive().activity,
+            Some(measured(ActivityState::LastActiveAt(
+                s.start + Duration::from_secs(1)
+            )))
+        );
+        s.fire(7);
+        assert_eq!(s.receive().wake, Some(WakeEvent::IndependentInput));
     });
 }
 
