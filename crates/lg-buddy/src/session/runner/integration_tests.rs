@@ -998,8 +998,18 @@ fn cancel_during_queue_wait_discards_clear_before_inhibition_reconciliation() {
 
 #[test]
 fn shared_gnome_worker_rearms_across_inhibition_changes_with_all_slots_full() {
-    use crate::sources::desktop::gnome::worker_tests::through_lock_grace;
+    use crate::session::activity::{Activity, ActivityCapabilities};
+    use crate::sources::desktop::gnome::{worker_tests::through_lock_grace, GnomeSource};
     let mut f = Fixture::new(ScreenBackend::Gnome);
+    let source = GnomeSource::new(true, true);
+    f.runner.activity = Activity::new([(
+        SourceId::Gnome,
+        ActivityCapabilities {
+            push: source.push_activity(),
+            pull: source.pull_activity(),
+        },
+    )]);
+    f.runner.activity.set_idle_interval(TIMEOUT);
     let (started, blocked) = mpsc::channel();
     let (resume, wait) = mpsc::channel();
     f.dispatcher.executor.blocked = Some((started, wait));
@@ -1007,15 +1017,22 @@ fn shared_gnome_worker_rearms_across_inhibition_changes_with_all_slots_full() {
     let updates = f.updates.clone();
     let start = f.start;
     let (locked, queued) = mpsc::channel();
+    let (drained, finish) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(move || {
             let mut wakes = Vec::new();
-            through_lock_grace(start, |update| {
-                let initial = update.activity.is_some();
+            through_lock_grace(&source, start, |update| {
+                let initial = update.activity.is_some()
+                    && update.observed_at == start
+                    && update.inhibition.is_none();
                 if update.wake == Some(WakeEvent::IndependentInput) {
                     wakes.push(update.observed_at - start);
                 }
                 updates.send(update).unwrap();
+                if wakes.len() == 3 {
+                    resume.send(()).unwrap();
+                    finish.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
                 if initial {
                     sender
                         .send(RunnerMessage::SessionEvent {
@@ -1033,14 +1050,19 @@ fn shared_gnome_worker_rearms_across_inhibition_changes_with_all_slots_full() {
                     }
                 }
             });
-            let _ = resume.send(());
+
             assert_eq!(
                 wakes,
-                [Duration::from_millis(40), Duration::from_millis(1670)]
+                [
+                    Duration::from_millis(40),
+                    Duration::from_millis(1020),
+                    Duration::from_millis(2650)
+                ]
             );
         });
         queued.recv().unwrap();
-        f.flush(2);
+        f.flush(3);
+        drained.send(()).unwrap();
     });
     assert!(
         !f.dispatcher.executor.stalled,
@@ -1051,11 +1073,11 @@ fn shared_gnome_worker_rearms_across_inhibition_changes_with_all_slots_full() {
     assert!(gate.allowed);
     assert_eq!(
         gate.contributions[0].diagnostics.last_release_at,
-        Some(start + Duration::from_millis(50))
+        Some(start + Duration::from_millis(1030))
     );
     assert_eq!(
-        f.runner.engine.time_until_action(f.at(2)),
-        Some(Duration::from_millis(9670))
+        f.runner.engine.time_until_action(f.at(3)),
+        Some(Duration::from_millis(9650))
     );
 }
 
@@ -1067,7 +1089,8 @@ fn mutter_input_inside_lock_grace_while_is_inhibited_is_pending_does_not_restore
     let mut wake_times = Vec::new();
     input_during_refresh(start, |update| {
         let at = update.observed_at;
-        let initial = update.activity.is_some();
+        let initial =
+            update.activity.is_some() && update.observed_at == start && update.inhibition.is_none();
         if update.wake == Some(WakeEvent::IndependentInput) {
             wake_times.push(at - start);
         }
@@ -1151,14 +1174,31 @@ fn gnome_only_resumes_blanking_before_session_manager_answers_on_reconnect() {
     let mut lost = false;
     reconnect_with_pending_inhibition(f.start, |update| {
         let at = update.observed_at;
-        let recovered =
-            lost && matches!(update.activity, Some(ActivityObservation::Available { .. }));
+        let measured = lost
+            && matches!(
+                update.activity,
+                Some(ActivityObservation::Available {
+                    state: ActivityState::LastActiveAt(_),
+                    ..
+                })
+            );
         lost |= matches!(update.activity, Some(ActivityObservation::Unavailable(_)));
-        f.updates.send(update).unwrap();
+        if measured {
+            let request = f.probes[0]
+                .query
+                .lock()
+                .unwrap()
+                .take()
+                .expect("measurement requested after reconnect");
+            request.publish(f.updates.as_ref(), update).unwrap();
+            request.complete(PullOutcome::Updated);
+        } else {
+            f.updates.send(update).unwrap();
+        }
         f.runner
             .process_ready(&mut io::sink(), &mut f.dispatcher, || at)
             .unwrap();
-        if recovered {
+        if measured {
             assert!(f.runner.activity.evaluate(at).native_available);
             assert!(f.dispatcher.executor.off.is_empty());
             f.flush(10);

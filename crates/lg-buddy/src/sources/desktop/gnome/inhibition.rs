@@ -89,6 +89,7 @@ pub(super) fn subscriptions() -> [BusSignalMatch<'static>; 2] {
 pub(super) struct SessionManager {
     owner: String,
     refresh: Refresh,
+    change_pending: bool,
 }
 
 enum Refresh {
@@ -114,6 +115,7 @@ impl SessionManager {
         Ok(Some(Self {
             owner: get_name_owner(bus, SERVICE)?,
             refresh: Refresh::Idle,
+            change_pending: false,
         }))
     }
 
@@ -132,10 +134,18 @@ impl SessionManager {
         matches!(self.refresh, Refresh::Draining(_))
     }
 
-    pub(super) fn take_snapshot(&mut self) -> Option<Snapshot> {
+    // A lookup in flight is not a transition. A change signal or a
+    // snapshot awaiting validation must settle before a concurrent idle read.
+    pub(super) fn reconciling_change(&self) -> bool {
+        self.change_pending
+            || matches!(self.refresh, Refresh::Validating(..) | Refresh::Draining(_))
+    }
+
+    pub(super) fn take_snapshot(&mut self, dirty: bool) -> Option<Snapshot> {
         if let Refresh::Draining(snapshot) = self.refresh {
             self.refresh = Refresh::Idle;
-            Some(snapshot)
+            self.change_pending = dirty;
+            (!dirty).then_some(snapshot)
         } else {
             None
         }
@@ -193,8 +203,10 @@ impl SessionManager {
         Ok(())
     }
 
-    pub(super) fn needs_refresh(&self, signal: &BusSignal) -> Result<bool, SessionBusError> {
-        changed(signal, &self.owner)
+    pub(super) fn needs_refresh(&mut self, signal: &BusSignal) -> Result<bool, SessionBusError> {
+        let refresh = changed(signal, &self.owner)?;
+        self.change_pending |= refresh;
+        Ok(refresh)
     }
 }
 

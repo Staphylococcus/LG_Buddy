@@ -73,10 +73,9 @@ These are the semantic events the runtime should reason about.
 
 The [native runner](../crates/lg-buddy/src/session/runner/native.rs) uses
 the [source contracts](https://github.com/Staphylococcus/LG_Buddy/issues/372)
-for activity and inhibition. The table shows the target capabilities. At
-[#377](https://github.com/Staphylococcus/LG_Buddy/issues/377) one GNOME
-worker handles Mutter, ScreenSaver and SessionManager. GNOME still uses
-push activity watches only.
+for activity and inhibition. One GNOME worker handles Mutter, ScreenSaver
+and SessionManager. It supplements push observations with idle measurements
+when the engine requests them.
 
 The runner constructs one `SourceAdapter` per source, takes the selected
 capability handles and hands the source to one worker. `run` consumes the
@@ -487,7 +486,9 @@ Current mapping:
 | `org.gnome.ScreenSaver.ActiveChanged (true,)` | Idle observation that cannot bypass LG Buddy's timeout | Implemented |
 | `org.gnome.ScreenSaver.ActiveChanged (false,)` | `Active` | Implemented |
 | `org.gnome.ScreenSaver.WakeUpScreen` | `WakeRequested` | Implemented |
-| Mutter `WatchFired` for the current `AddUserActiveWatch` | `UserActivity` | Implemented |
+| Mutter `WatchFired` for the current `AddUserActiveWatch` | `Active` and independent input | Implemented |
+| Mutter `WatchFired` for the persistent `AddIdleWatch` | `LastActiveAt` from receipt time minus the requested interval | Implemented |
+| Mutter `GetIdletime` on request | `LastActiveAt` from reply time minus the idle duration | Implemented |
 
 Notes:
 
@@ -503,7 +504,7 @@ Notes:
   pending calls. On disconnect, it processes queued watch replies and signals
   in order without starting new requests, then reports both capabilities
   unavailable in one update. It retries with fresh subscriptions, owner
-  lookups and a new watch.
+  lookups and new watches.
 - A service failure affects only its own capability. GNOME activity works
   without SessionManager. With explicit Wayland activity, the GNOME worker
   subscribes only to inhibition and owner changes.
@@ -522,9 +523,27 @@ Notes:
   the read or in that queue triggers a fresh query before publication.
   Owner replacement drops the old contribution before the worker reads the
   new owner, so recovery cannot imply a release.
-- The worker rearms Mutter's one-shot user-active watch after each valid
-  signal. Only the current owner and watch ID can report input. A counter
-  reset on inhibitor release supplies no input event.
+- The worker registers a persistent idle watch at the engine's interval
+  and a one-shot input watch. Both require nonzero IDs. The readiness
+  probe uses the default interval and removes every watch it acquired.
+- The first input consumes the one-shot watch. During ordinary activity the
+  worker waits for idle before rearming. It makes no periodic idle reads.
+  Only the current owner and watch ID can report input. Registration,
+  measurements and inhibitor release never emit a wake.
+- For an independent input request the worker reuses a live watch or arms
+  one at the requested threshold, even while the runner waits for the TV.
+  Earlier input retains its receipt time and leaves the request pending.
+- Confirmed inhibition switches activity to `PushWithPull`. Losing
+  SessionManager leaves the activity mode intact. The engine decides whether
+  and when to query. Each query first ensures the input watch covers the
+  measurement. The first failed measurement retains the reading. A second
+  consecutive failure sets it to `Unknown` without disabling input or
+  inhibition. A successful reading resets the failure count.
+- The worker reconciles observed inhibitor changes before accepting an idle
+  reply. New input, cancellation or confirmed release supersedes the pending
+  measurement. On release the worker preserves the current reading, publishes
+  `Push` and `Clear` together and ensures an input watch is live. Mutter's
+  counter reset alone supplies no input event.
 - LG Buddy owns the configured timeout value for this backend.
 - LG Buddy owns one inactivity deadline. Desktop, auxiliary, active, and wake
   activity reports reset it; expiry after `screen_idle_timeout` triggers blanking.

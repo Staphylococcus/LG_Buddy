@@ -1,21 +1,22 @@
 //! One connection and one signal dispatcher for all selected GNOME capabilities.
 use super::inhibition::{self, SessionManager, RECONCILE_INTERVAL};
+use super::mutter::{Activity, ActivityHandle, Measurement, Phase, Watches};
 use super::state::{GnomeState, ManagerReading, Observation};
 use super::{
-    gnome_service_status_from_session_bus, resolve_screen_saver_owner, Activity, GnomeSourceError,
+    gnome_service_status_from_session_bus, resolve_screen_saver_owner, GnomeSourceError,
     TrustedScreenSaverSignals, ACTIVITY_SIGNALS, GNOME_BUS_PROCESS_INTERVAL,
     GNOME_IDLE_MONITOR_NAME, GNOME_REQUIRED_SERVICES_REASON, GNOME_SCREEN_SAVER_NAME,
     GNOME_SHELL_NAME, OWNER_CHANGES,
 };
 use crate::inhibition::{InhibitionStatus, PushInhibition};
-use crate::session::activity::{ActivityObservation, PushActivity, WakeEvent};
+use crate::session::activity::{ActivityObservation, PullActivity, PushActivity, WakeEvent};
 use crate::session::SessionEvent;
 use crate::session_bus::{
     new_session_bus_client, parse_name_owner_changed_signal, BusEvent, BusSignal, BusSignalMatch,
     PendingCall, SessionBusClient, SessionBusError, DBUS_SERVICE_NAME,
 };
 use crate::sources::desktop::{
-    wait_for_retry, AdapterUpdate, SourceAdapter, SourceId, UpdateSender,
+    wait_for_retry, AdapterUpdate, PullOutcome, SourceAdapter, SourceId, UpdateSender,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -28,11 +29,6 @@ const RETRY: Duration = Duration::from_secs(2);
 #[derive(Default)]
 struct Availability(AtomicBool);
 
-impl PushActivity for Availability {
-    fn is_available(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
 impl PushInhibition for Availability {
     fn is_available(&self) -> bool {
         self.0.load(Ordering::Acquire)
@@ -40,7 +36,7 @@ impl PushInhibition for Availability {
 }
 
 pub(crate) struct GnomeSource {
-    activity: Option<Arc<Availability>>,
+    activity: Option<Arc<ActivityHandle>>,
     inhibition: Option<Arc<Availability>>,
 }
 
@@ -49,6 +45,9 @@ impl SourceAdapter for GnomeSource {
         SourceId::Gnome
     }
     fn push_activity(&self) -> Option<Arc<dyn PushActivity>> {
+        Some(self.activity.clone()?)
+    }
+    fn pull_activity(&self) -> Option<Arc<dyn PullActivity>> {
         Some(self.activity.clone()?)
     }
     fn push_inhibition(&self) -> Option<Arc<dyn PushInhibition>> {
@@ -84,13 +83,9 @@ impl GnomeSource {
         mut publish: impl FnMut(AdapterUpdate),
     ) {
         let mut state = GnomeState::default();
-        let mut observe = |at, observation| {
-            let update = state.observe(at, observation);
+        let mut send = |update: AdapterUpdate| {
             if let (Some(handle), Some(reading)) = (&self.activity, &update.activity) {
-                handle.0.store(
-                    matches!(reading, ActivityObservation::Available { .. }),
-                    Ordering::Release,
-                );
+                handle.set_available(matches!(reading, ActivityObservation::Available { .. }));
             }
             if let (Some(handle), Some(reading)) = (&self.inhibition, &update.inhibition) {
                 handle.0.store(
@@ -101,14 +96,20 @@ impl GnomeSource {
                     Ordering::Release,
                 );
             }
+            let lost = matches!(update.activity, Some(ActivityObservation::Unavailable(_)));
             publish(update);
+            if lost {
+                if let Some(handle) = &self.activity {
+                    handle.fail_queued_query();
+                }
+            }
         };
         while !stop.load(Ordering::Acquire) {
-            let result = connect().and_then(|mut bus| {
-                let mut connection = Connection::new(self, now());
-                connection.watch(&mut bus, stop, &now, &mut observe)
-            });
+            let mut connection = Connection::new(self, now(), &mut state);
+            let result =
+                connect().and_then(|mut bus| connection.watch(&mut bus, stop, &now, &mut send));
             if stop.load(Ordering::Acquire) {
+                connection.retire_activity();
                 break;
             }
             if let Err(error) = result {
@@ -121,11 +122,16 @@ impl GnomeSource {
                     }
                     (None, None) => break,
                 };
-                observe(now(), loss);
+                send(connection.state.observe(now(), loss));
+                connection.retire_activity();
                 retry(stop);
             }
         }
-        for handle in self.activity.iter().chain(&self.inhibition) {
+        if let Some(handle) = &self.activity {
+            handle.set_available(false);
+            handle.fail_queued_query();
+        }
+        if let Some(handle) = &self.inhibition {
             handle.0.store(false, Ordering::Release);
         }
     }
@@ -161,15 +167,19 @@ impl<T> Capability<T> {
     }
 }
 
-struct Connection {
+struct Connection<'a> {
+    state: &'a mut GnomeState,
+    handle: Option<&'a ActivityHandle>,
     activity: Capability<Activity>,
     screen_saver: Option<TrustedScreenSaverSignals>,
     manager: Capability<SessionManager>,
 }
 
-impl Connection {
-    fn new(source: &GnomeSource, now: Instant) -> Self {
+impl<'a> Connection<'a> {
+    fn new(source: &'a GnomeSource, now: Instant, state: &'a mut GnomeState) -> Self {
         Self {
+            state,
+            handle: source.activity.as_deref(),
             activity: Capability::new(ACTIVITY_SIGNALS, source.activity.as_ref().map(|_| now)),
             screen_saver: None,
             manager: Capability::new(
@@ -201,7 +211,7 @@ impl Connection {
             })?;
             self.screen_saver = Some(TrustedScreenSaverSignals::new(Some(owner)));
         }
-        Activity::connect(bus)
+        Watches::resolve(bus, self.handle.unwrap().interval()).map(Activity::new)
     }
 
     fn refresh(
@@ -226,29 +236,52 @@ impl Connection {
         &mut self,
         status: ManagerReading,
         at: Instant,
-        observe: &mut impl FnMut(Instant, Observation),
+        publish: &mut impl FnMut(AdapterUpdate),
     ) {
         self.manager.service = None;
         self.manager.due = Some(at + RETRY);
-        observe(at, Observation::SessionManager(status));
+        publish(self.state.observe(at, Observation::SessionManager(status)));
     }
 
     fn activity_failed(
         &mut self,
         err: GnomeSourceError,
         at: Instant,
-        observe: &mut impl FnMut(Instant, Observation),
+        publish: &mut impl FnMut(AdapterUpdate),
     ) {
-        self.activity.service = None;
         self.activity.due = Some(at + RETRY);
-        observe(at, Observation::Watch(Err(reason(err))));
+        publish(self.state.observe(at, Observation::Watch(Err(reason(err)))));
+        self.retire_activity();
+    }
+
+    // The runner drains publications before handling a pull completion. Keep
+    // the reply channel live through the corresponding loss publication.
+    fn retire_activity(&mut self) {
+        if let Some(mut activity) = self.activity.service.take() {
+            activity.finish_query(PullOutcome::Failed);
+        }
+    }
+
+    fn registration_failed(
+        &mut self,
+        bus: &mut impl SessionBusClient,
+        err: GnomeSourceError,
+        at: Instant,
+        publish: &mut impl FnMut(AdapterUpdate),
+    ) {
+        if let Some(activity) = &self.activity.service {
+            for remove in activity.watches.removals() {
+                let _ = bus.start_call(remove);
+            }
+        }
+        self.activity_failed(err, at, publish);
     }
 
     fn start_due(
         &mut self,
         bus: &mut impl SessionBusClient,
         now: &impl Fn() -> Instant,
-        observe: &mut impl FnMut(Instant, Observation),
+        publish: &mut impl FnMut(AdapterUpdate),
     ) {
         let at = now();
         if self.activity.due.is_some_and(|due| at >= due) {
@@ -257,15 +290,22 @@ impl Connection {
                 return;
             }
             match result {
-                Err(err) => self.activity_failed(err, now(), observe),
+                Err(err) => self.activity_failed(err, now(), publish),
                 Ok(activity) => {
-                    let registering = activity.registering();
                     self.activity.service = Some(activity);
                     self.activity.due = None;
-                    if !registering {
-                        observe(now(), Observation::Watch(Ok(())));
-                    }
                 }
+            }
+        }
+        if let (Some(activity), Some(handle)) = (&mut self.activity.service, self.handle) {
+            let result = activity.service_requests(bus, handle, self.state.needs_pull(), now);
+            if !bus.is_connected() {
+                return;
+            }
+            if let Err(err) = result {
+                self.registration_failed(bus, err, now(), publish);
+            } else if let Some(reading) = activity.take_ready() {
+                publish(self.state.observe(now(), Observation::Watch(Ok(reading))));
             }
         }
         // Drain queued invalidations before starting the next read.
@@ -279,7 +319,7 @@ impl Connection {
             self.manager.due = None;
             if let Err(status) = self.refresh(bus, now) {
                 if bus.is_connected() {
-                    self.manager_failed(status, now(), observe);
+                    self.manager_failed(status, now(), publish);
                 }
             }
         }
@@ -291,7 +331,7 @@ impl Connection {
     // normal dispatch, including their observation times. Never wait for traffic.
     fn queued_at_lookup(
         bus: &mut impl SessionBusClient,
-        mut pending: [Option<PendingCall>; 2],
+        mut pending: [Option<PendingCall>; 3],
         now: &impl Fn() -> Instant,
         screen_saver: &mut TrustedScreenSaverSignals,
     ) -> Result<Vec<(Instant, Option<BusEvent>)>, SessionBusError> {
@@ -332,14 +372,14 @@ impl Connection {
         bus: &mut impl SessionBusClient,
         stop: &AtomicBool,
         now: &impl Fn() -> Instant,
-        observe: &mut impl FnMut(Instant, Observation),
+        publish: &mut impl FnMut(AdapterUpdate),
     ) -> Result<(), SessionBusError> {
         bus.add_signal_match(OWNER_CHANGES)?;
         let mut queued = std::vec::IntoIter::default();
         while !stop.load(Ordering::Acquire) {
             let awaiting_owner = self.screen_saver.is_none();
             if bus.is_connected() {
-                self.start_due(bus, now, observe);
+                self.start_due(bus, now, publish);
             }
             if stop.load(Ordering::Acquire) {
                 break;
@@ -347,26 +387,43 @@ impl Connection {
             // A disconnecting read can leave a watch reply and its firing in
             // libdbus. Keep dispatching them in order without starting new work.
             let connected = bus.is_connected();
-            let watch = self
-                .activity
-                .service
-                .as_ref()
-                .and_then(Activity::pending_call);
+            let activity = self.activity.service.as_ref();
+            let watch = activity.and_then(|a| a.registration);
+            let sample = activity.and_then(Activity::pending_read);
             let manager = self.manager.service.as_ref().filter(|_| connected);
             let read = manager.and_then(SessionManager::pending_call);
             if let (true, Some(screen_saver)) = (awaiting_owner, &mut self.screen_saver) {
-                queued = Self::queued_at_lookup(bus, [watch, read], now, screen_saver)?.into_iter();
+                queued = Self::queued_at_lookup(bus, [watch, read, sample], now, screen_saver)?
+                    .into_iter();
             }
             // After owner validation, consume the existing queue without
             // waiting for new traffic from any of the services.
-            let timeout = if !connected || manager.is_some_and(SessionManager::draining) {
+            let received = activity.is_some_and(|a| {
+                matches!(
+                    a.measurement,
+                    Some(Measurement {
+                        phase: Phase::Received(..),
+                        ..
+                    })
+                )
+            });
+            let timeout = if !connected
+                || manager.is_some_and(SessionManager::draining)
+                || (received && !manager.is_some_and(SessionManager::reconciling_change))
+            {
                 Duration::ZERO
             } else {
-                GNOME_BUS_PROCESS_INTERVAL
+                self.handle
+                    .and_then(ActivityHandle::input_from)
+                    .and_then(|at| at.checked_duration_since(now()))
+                    .filter(|d| !d.is_zero())
+                    .map_or(GNOME_BUS_PROCESS_INTERVAL, |delay| {
+                        delay.min(GNOME_BUS_PROCESS_INTERVAL)
+                    })
             };
             let (at, event) = match queued.next() {
                 Some(queued) => queued,
-                None => match bus.next_event(timeout, &[watch, read]) {
+                None => match bus.next_event(timeout, &[watch, read, sample]) {
                     Err(_) if connected && !bus.is_connected() => continue,
                     result => (now(), result?),
                 },
@@ -375,16 +432,17 @@ impl Connection {
                 break;
             }
             match event {
-                Some(BusEvent::Signal(signal)) => self.dispatch(bus, &signal, at, observe),
+                Some(BusEvent::Signal(signal)) => self.dispatch(bus, &signal, at, publish),
                 Some(BusEvent::Reply(call, result)) if Some(call) == watch => {
                     let activity = self.activity.service.as_mut().expect("pending watch");
-                    let registering = activity.registering();
-                    let result = activity.accept(result);
-                    if bus.is_connected() {
-                        match result {
-                            Err(err) => self.activity_failed(err, at, observe),
-                            Ok(()) if registering => observe(at, Observation::Watch(Ok(()))),
-                            Ok(()) => {}
+                    activity.registration = None;
+                    if let Err(err) = activity.watches.accept(result) {
+                        if bus.is_connected() {
+                            self.registration_failed(bus, err, at, publish);
+                        }
+                    } else if let Some(reading) = activity.take_ready() {
+                        if bus.is_connected() {
+                            publish(self.state.observe(at, Observation::Watch(Ok(reading))));
                         }
                     }
                 }
@@ -403,29 +461,54 @@ impl Connection {
                             self.manager_failed(
                                 ManagerReading::Unavailable(reason(err)),
                                 at,
-                                observe,
+                                publish,
                             );
                         }
                     }
                 }
+                Some(BusEvent::Reply(call, result)) if Some(call) == sample => {
+                    let measurement = self
+                        .activity
+                        .service
+                        .as_mut()
+                        .and_then(|a| a.measurement.as_mut())
+                        .expect("pending idle measurement");
+                    measurement.phase = Measurement::received(at, result);
+                }
                 Some(BusEvent::Reply(..)) => continue,
                 None => {
                     // Drain queued invalidations before accepting the snapshot.
+                    let dirty = self.manager.due.is_some();
                     if let Some(snapshot) = self
                         .manager
                         .service
                         .as_mut()
-                        .and_then(SessionManager::take_snapshot)
+                        .and_then(|manager| manager.take_snapshot(dirty))
                     {
-                        if self.manager.due.is_none() {
-                            self.manager.due = Some(at + RECONCILE_INTERVAL);
-                            observe(
-                                snapshot.observed_at,
-                                Observation::SessionManager(ManagerReading::IsInhibited(
-                                    snapshot.inhibited,
-                                )),
-                            );
+                        self.manager.due = Some(at + RECONCILE_INTERVAL);
+                        let release = self.state.needs_pull() && !snapshot.inhibited;
+                        publish(self.state.observe(
+                            snapshot.observed_at,
+                            Observation::SessionManager(ManagerReading::IsInhibited(
+                                snapshot.inhibited,
+                            )),
+                        ));
+                        if release {
+                            if let Some(activity) = &mut self.activity.service {
+                                activity.want_input = true;
+                                activity.finish_query(PullOutcome::Unchanged);
+                            }
                         }
+                    }
+                    // A change signal can precede either method reply. Finish
+                    // the observed refresh and drain queued signals first.
+                    if !self
+                        .manager
+                        .service
+                        .as_ref()
+                        .is_some_and(SessionManager::reconciling_change)
+                    {
+                        self.commit_measurement(publish);
                     }
                 }
             }
@@ -433,41 +516,70 @@ impl Connection {
         Ok(())
     }
 
+    fn commit_measurement(&mut self, publish: &mut impl FnMut(AdapterUpdate)) {
+        let Some(activity) = self.activity.service.as_mut() else {
+            return;
+        };
+        let Some(Measurement {
+            phase: Phase::Received(at, last),
+            ..
+        }) = activity.measurement.as_ref()
+        else {
+            return;
+        };
+        let (at, last) = (*at, *last);
+        let request = activity.measurement.take().unwrap().request;
+        if !request.is_cancelled() {
+            if let Some(update) = self.state.measurement(at, last) {
+                publish(update);
+            }
+        }
+        request.complete(if last.is_some() {
+            PullOutcome::Updated
+        } else {
+            PullOutcome::Failed
+        });
+    }
+
     fn dispatch(
         &mut self,
         bus: &mut dyn SessionBusClient,
         signal: &BusSignal,
         at: Instant,
-        observe: &mut impl FnMut(Instant, Observation),
+        publish: &mut impl FnMut(AdapterUpdate),
     ) {
         if let Some(screen_saver) = &mut self.screen_saver {
             match screen_saver.observe(signal) {
-                Some(SessionEvent::Active) => {
-                    observe(at, Observation::Wake(WakeEvent::ProviderActive))
-                }
-                Some(SessionEvent::WakeRequested) => {
-                    observe(at, Observation::Wake(WakeEvent::WakeRequested))
-                }
+                Some(SessionEvent::Active) => publish(
+                    self.state
+                        .observe(at, Observation::Wake(WakeEvent::ProviderActive)),
+                ),
+                Some(SessionEvent::WakeRequested) => publish(
+                    self.state
+                        .observe(at, Observation::Wake(WakeEvent::WakeRequested)),
+                ),
                 _ => {}
             }
         }
-        if let Some(activity) = &mut self.activity.service {
-            let result = activity.observe(bus, signal, |wake| {
-                observe(at, Observation::Wake(wake));
-            });
-            if let Some(err) = result.err().filter(|_| bus.is_connected()) {
-                self.activity_failed(err, at, observe);
+        if let (Some(activity), Some(handle)) = (&mut self.activity.service, self.handle) {
+            match activity.observe(signal, at, handle) {
+                Ok(Some(observation)) => {
+                    publish(self.state.observe(at, observation));
+                    activity.finish_query(PullOutcome::Unchanged);
+                }
+                Err(err) if bus.is_connected() => self.activity_failed(err, at, publish),
+                _ => {}
             }
         }
         if !bus.is_connected() {
             return;
         }
-        if let Some(manager) = &self.manager.service {
+        if let Some(manager) = &mut self.manager.service {
             match manager.needs_refresh(signal) {
                 Ok(true) => self.manager.due = Some(at),
                 Ok(false) => {}
                 Err(err) => {
-                    self.manager_failed(ManagerReading::Unavailable(reason(err)), at, observe);
+                    self.manager_failed(ManagerReading::Unavailable(reason(err)), at, publish);
                 }
             }
         }

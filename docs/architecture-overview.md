@@ -395,7 +395,9 @@ The current split is:
   - NetworkManager `pre-down` dispatcher source
   - emits `NetworkTeardownImminent` with the logind sleep-phase reading
 - `sources/desktop/gnome.rs`
-  - owns Mutter user-active watches and validates ScreenSaver signals
+  - validates ScreenSaver signals
+- `sources/desktop/gnome/mutter.rs`
+  - owns idle and user-active watches and handles requests for idle measurements
 - `sources/desktop/gnome/worker.rs`
   - collects activity and inhibition observations on one bus connection and
     publishes updates to the runner
@@ -1048,8 +1050,8 @@ The detailed session model is documented in `docs/session-backend-model.md`.
 - one session-bus worker for the selected GNOME capabilities
 - SessionManager inhibition snapshots and owner validation
 - ScreenSaver sender ownership validation and signal mapping
-- Mutter user-active watches independent of inhibition, and normalized activity
-  observations
+- persistent Mutter idle watches, one-shot input watches and idle measurements
+  on request
 
 `sources/desktop/wayland.rs` is the native Wayland adapter. It owns the
 Wayland connection, registry, every advertised seat, and zero-timeout idle

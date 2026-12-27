@@ -1806,6 +1806,7 @@ mod tests {
                         .map(|owner| BusReply::new(vec![BusValue::String(owner)]))
                         .ok_or_else(|| SessionBusError::Transport("no owner".into()))
                 }
+                "AddIdleWatch" => Ok(BusReply::new(vec![BusValue::U32(81)])),
                 "AddUserActiveWatch" => {
                     if Some(call.destination) != self.idle_monitor_owner.as_deref() {
                         return Err(SessionBusError::Transport("wrong owner".into()));
