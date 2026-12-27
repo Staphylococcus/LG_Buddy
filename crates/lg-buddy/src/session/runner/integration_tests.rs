@@ -766,7 +766,7 @@ fn overlapping_sources_preserve_times_and_do_not_overwrite_newer_input() {
     ] {
         sender.send(RunnerMessage::Update(update)).unwrap();
     }
-    let RunnerMessage::DesktopWakes(batch) = receiver.try_recv().unwrap() else {
+    let RunnerMessage::DesktopBatch(batch) = receiver.try_recv().unwrap() else {
         panic!("expected a wake batch")
     };
     let wakes = batch.take();
@@ -894,4 +894,67 @@ fn cancel_during_queue_wait_discards_clear_before_inhibition_reconciliation() {
     assert_eq!(verdict.release_not_before, None);
     assert!(verdict.can_blank);
     assert_eq!(f.dispatcher.executor.off.len(), 2);
+}
+
+#[test]
+fn shared_gnome_worker_rearms_across_inhibition_changes_with_all_slots_full() {
+    use crate::sources::desktop::gnome::worker_tests::through_lock_grace;
+    let mut f = Fixture::new(ScreenBackend::Gnome);
+    let (started, blocked) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    f.dispatcher.executor.blocked = Some((started, wait));
+    let sender = f.runner.sender.clone();
+    let updates = f.updates.clone();
+    let start = f.start;
+    let (locked, queued) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut wakes = Vec::new();
+            through_lock_grace(start, |update| {
+                let initial = update.activity.is_some();
+                if update.wake == Some(WakeEvent::IndependentInput) {
+                    wakes.push(update.observed_at - start);
+                }
+                updates.send(update).unwrap();
+                if initial {
+                    sender
+                        .send(RunnerMessage::SessionEvent {
+                            event: SessionEvent::Lock,
+                            source: EventSource::LinuxLogind,
+                            observed_at: start,
+                        })
+                        .unwrap();
+                    locked.send(()).unwrap();
+                    blocked.recv().unwrap();
+                    for i in 0..native::QUEUE_SIZE {
+                        sender
+                            .send(RunnerMessage::Diagnostic(format!("slot {i}")))
+                            .unwrap();
+                    }
+                }
+            });
+            let _ = resume.send(());
+            assert_eq!(
+                wakes,
+                [Duration::from_millis(40), Duration::from_millis(1670)]
+            );
+        });
+        queued.recv().unwrap();
+        f.flush(2);
+    });
+    assert!(
+        !f.dispatcher.executor.stalled,
+        "worker blocked before rearming Mutter"
+    );
+    assert_eq!(f.dispatcher.executor.on.len(), 1);
+    let gate = f.runner.inhibition.as_ref().unwrap().maintained();
+    assert!(gate.allowed);
+    assert_eq!(
+        gate.contributions[0].diagnostics.last_release_at,
+        Some(start + Duration::from_millis(50))
+    );
+    assert_eq!(
+        f.runner.engine.time_until_action(f.at(2)),
+        Some(Duration::from_millis(9670))
+    );
 }

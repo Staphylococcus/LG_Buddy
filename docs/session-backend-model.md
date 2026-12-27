@@ -245,16 +245,19 @@ Explicit `gnome` and `wayland` configurations restrict activity to that source.
 The compatibility `detect-backend` presentation remains until #218; its single
 reported value does not select the automatic runtime's source set.
 
-The runner keeps 64 queue slots and reserves space at the tail for one
-additional batch of desktop wakes. Even when all 64 slots hold earlier
-messages, the first wake can enter the queue while the runner waits for the
-TV. The GNOME adapter can then rearm its one-shot Mutter watch. Wakes share the
-batch and keep the latest timestamp per source and kind. The runner processes
-the batch in timestamp order. A combined update, pull publication, availability
-change, lock, DPMS event or other message ends the batch and keeps its place
-in the queue. The inactivity engine
-decides how each observation affects policy. Overlapping reports do not
-extend a deadline beyond their observation times or repeat a restore.
+The runner keeps 64 ordinary queue slots and reserves one bounded batch at
+the tail. When all slots fill, the batch accepts desktop wakes and GNOME push
+updates. This lets the shared GNOME worker publish an inhibition change and
+rearm Mutter while the runner waits for the TV. Pulls, locks and DPMS events
+keep their ordinary queue positions.
+
+Within each uninterrupted burst of wakes, the runner keeps the latest timestamp
+per source and kind and processes wakes in timestamp order. When the batch
+reaches 64 observations, the runner retains whole updates in arrival order
+for the latest wakes, availability, pending check cancellation and inhibition
+history. It keeps the observations that distinguish release from recovery.
+The inactivity engine decides how each observation affects policy. Overlapping
+reports do not extend a deadline beyond their observation times or repeat a restore.
 The engine retains valid input history across connection failures.
 Connection handles, owner changes and obsolete protocol objects stay private to
 each adapter. Input received during setup is delivered immediately without a
@@ -488,8 +491,9 @@ Notes:
 
 - GNOME activity requires GNOME Shell, `org.gnome.ScreenSaver`, and `org.gnome.Mutter.IdleMonitor`.
 - One GNOME worker owns the session bus connection. It reports the initial
-  state of both selected capabilities together. A bus disconnect makes both
-  unavailable in one update. The worker retries with fresh subscriptions,
+  state of both selected capabilities together. On disconnect, it reports both
+  capabilities unavailable in one update. If a method call detects the loss,
+  the worker drains earlier input first. It retries with fresh subscriptions,
   owner lookups and a new watch.
 - A service failure affects only its own capability. GNOME activity works
   without SessionManager. With explicit Wayland activity, the GNOME worker

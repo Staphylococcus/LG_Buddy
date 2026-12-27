@@ -245,8 +245,23 @@ impl Connection {
         }
         while !stop.load(Ordering::Acquire) {
             let at = now();
+            // A blocking call can detect a disconnect before process() has
+            // delivered earlier signals. Drain them through the same dispatcher
+            // before run_with publishes the single shared loss.
+            if !bus.is_connected() {
+                let Some(signal) = bus.process(DRAIN_INTERVAL)? else {
+                    return Err(SessionBusError::Transport(
+                        "GNOME session bus disconnected".into(),
+                    ));
+                };
+                self.dispatch(bus, &signal, now(), publish);
+                continue;
+            }
             if self.activity.due.is_some_and(|due| at >= due) {
                 let status = self.start_activity(bus, now);
+                if !bus.is_connected() {
+                    continue;
+                }
                 let mut update = AdapterUpdate::new(SourceId::Gnome, now());
                 update.activity = Some(status);
                 self.initial_activity = None;
@@ -259,6 +274,9 @@ impl Connection {
                     break;
                 }
                 if let Err(status) = result {
+                    if !bus.is_connected() {
+                        continue;
+                    }
                     let at = now();
                     self.manager.service = None;
                     self.manager.due = Some(at + RETRY);
@@ -312,7 +330,7 @@ impl Connection {
                 input.wake = Some(wake);
                 publish(input);
             });
-            if let Err(err) = result {
+            if let Some(err) = result.err().filter(|_| bus.is_connected()) {
                 self.activity.service = None;
                 self.activity.due = Some(at + RETRY);
                 self.initial_activity = None;
@@ -320,6 +338,9 @@ impl Connection {
                 loss.activity = Some(ActivityObservation::Unavailable(reason(err)));
                 publish(loss);
             }
+        }
+        if !bus.is_connected() {
+            return;
         }
         if let Some(manager) = &mut self.manager.service {
             match manager.needs_refresh(signal) {

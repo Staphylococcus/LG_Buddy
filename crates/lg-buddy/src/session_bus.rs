@@ -412,6 +412,12 @@ fn normalize_dbus_owner(owner: &str) -> Option<String> {
 }
 
 pub trait SessionBusClient {
+    /// Only a confirmed transport disconnect invalidates every service.
+    /// Individual method failures can occur on a healthy bus.
+    fn is_connected(&self) -> bool {
+        true
+    }
+
     fn name_has_owner(&mut self, name: &str) -> Result<bool, SessionBusError>;
     fn call_method(&mut self, call: BusMethodCall<'_>) -> Result<BusReply, SessionBusError>;
     fn add_signal_match(&mut self, rule: BusSignalMatch<'_>) -> Result<(), SessionBusError>;
@@ -440,6 +446,10 @@ pub trait SessionBusClient {
 }
 
 impl<T: SessionBusClient + ?Sized> SessionBusClient for Box<T> {
+    fn is_connected(&self) -> bool {
+        (**self).is_connected()
+    }
+
     fn name_has_owner(&mut self, name: &str) -> Result<bool, SessionBusError> {
         (**self).name_has_owner(name)
     }
@@ -511,6 +521,10 @@ impl DbusSessionBusClient {
 }
 
 impl SessionBusClient for DbusSessionBusClient {
+    fn is_connected(&self) -> bool {
+        self.connection.channel().is_connected()
+    }
+
     fn name_has_owner(&mut self, name: &str) -> Result<bool, SessionBusError> {
         self.call_method(
             BusMethodCall::new(
@@ -714,6 +728,9 @@ fn dbus_message_item_kind(item: &DbusMessageItem) -> &'static str {
         DbusMessageItem::UnixFd(_) => "fd",
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::PrivateDbusDaemon;
 
 #[cfg(test)]
 mod tests {
@@ -1193,7 +1210,7 @@ mod tests {
     }
 
     /// Owns a private test bus and reaps it before joining its address reader.
-    struct PrivateDbusDaemon {
+    pub(crate) struct PrivateDbusDaemon {
         address: String,
         child: Child,
         stdout_reader: Option<JoinHandle<()>>,
@@ -1220,7 +1237,7 @@ mod tests {
   </policy>
 </busconfig>"#;
 
-        fn start() -> Result<Self, String> {
+        pub(crate) fn start() -> Result<Self, String> {
             let config = PrivateDbusConfig::new(Self::TEST_BUS_CONFIG)?;
             let child = Command::new("dbus-daemon")
                 .arg("--config-file")
@@ -1260,7 +1277,7 @@ mod tests {
             Ok(daemon)
         }
 
-        fn address(&self) -> &str {
+        pub(crate) fn address(&self) -> &str {
             &self.address
         }
 
@@ -1268,7 +1285,7 @@ mod tests {
             self.child.id() as libc::pid_t
         }
 
-        fn stop_daemon(&mut self) {
+        pub(crate) fn stop_daemon(&mut self) {
             let _ = self.child.kill();
             self.child.wait().expect("reap private dbus-daemon");
         }

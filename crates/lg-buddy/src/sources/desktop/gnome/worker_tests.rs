@@ -456,3 +456,157 @@ fn inhibition_only_uses_no_activity_services_and_activity_failure_keeps_inhibiti
         assert!(wakes(&events).is_empty());
     }
 }
+
+// Exercise the same worker loop as the native runner. The bus delivers one
+// watch firing inside grace, then the next watch fires after the threshold.
+pub(crate) fn through_lock_grace(start: Instant, publish: impl FnMut(AdapterUpdate)) {
+    let stop = AtomicBool::new(false);
+    let clock = Cell::new(start);
+    let mut steps = vec![
+        Step::Quiet,
+        change(SESSION, "InhibitorAdded"),
+        Step::Quiet,
+        input(MUTTER, 1),
+        change(SESSION, "InhibitorRemoved"),
+        Step::Quiet,
+    ];
+    // Keep changing inhibition beyond a whole queue of updates. Losing an
+    // inhibited owner and recovering clear must preserve the release at 50ms.
+    let mut readings = vec![false, true, false];
+    for _ in 0..32 {
+        steps.extend([
+            change(SESSION, "InhibitorAdded"),
+            Step::Quiet,
+            owner(MANAGER, SESSION, ""),
+            owner(MANAGER, "", SESSION),
+            Step::Quiet,
+        ]);
+        readings.extend([true, false]);
+    }
+    steps.push(input(MUTTER, 2));
+    let mut sequence = Some(script(&readings, steps));
+    GnomeSource::new(true, true).run_with(
+        &stop,
+        || {
+            Ok(Bus {
+                script: sequence.take().unwrap(),
+                clock: &clock,
+                stop: &stop,
+                next_watch: 0,
+                activity: true,
+                matches: vec![],
+            })
+        },
+        |_| panic!("unexpected retry"),
+        || clock.get(),
+        publish,
+    );
+}
+
+#[test]
+fn shared_disconnect_during_is_inhibited_keeps_queued_input_and_reports_one_loss() {
+    check_method_disconnect("IsInhibited");
+}
+
+#[test]
+fn shared_disconnect_during_rearm_keeps_the_firing_and_reports_one_loss() {
+    check_method_disconnect("AddUserActiveWatch");
+}
+
+fn check_method_disconnect(interrupted: &str) {
+    use crate::session_bus::{DbusSessionBusClient, PrivateDbusDaemon, SessionBusClient};
+    use dbus::{blocking::Connection, Message};
+    use std::sync::mpsc;
+
+    let mut daemon = PrivateDbusDaemon::start().unwrap();
+    let service = Connection::new_address(daemon.address()).unwrap();
+    for name in [
+        GNOME_SHELL_NAME,
+        GNOME_SCREEN_SAVER_NAME,
+        GNOME_IDLE_MONITOR_NAME,
+        MANAGER,
+    ] {
+        service.request_name(name, false, false, true).unwrap();
+    }
+    let client = DbusSessionBusClient::new_address(daemon.address()).unwrap();
+    let mut client = Some(Box::new(client) as Box<dyn SessionBusClient + Send>);
+    let (ready_tx, started) = mpsc::channel();
+    let stop = AtomicBool::new(false);
+    let mut events = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let next_call = |member: &str| loop {
+                let msg = service
+                    .channel()
+                    .blocking_pop_message(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("expected GNOME method call");
+                if msg.msg_type() == dbus::MessageType::MethodCall {
+                    assert_eq!(msg.member().unwrap().to_string(), member);
+                    break msg;
+                }
+            };
+            let send = |msg| {
+                service.channel().send(msg).unwrap();
+                service.channel().flush();
+            };
+            let fire = || {
+                send(
+                    Message::new_signal(
+                        GNOME_IDLE_MONITOR_PATH,
+                        GNOME_IDLE_MONITOR_INTERFACE,
+                        "WatchFired",
+                    )
+                    .unwrap()
+                    .append1(7u32),
+                )
+            };
+            send(
+                next_call("AddUserActiveWatch")
+                    .method_return()
+                    .append1(7u32),
+            );
+            send(next_call("IsInhibited").method_return().append1(true));
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            if interrupted == "IsInhibited" {
+                send(
+                    Message::new_signal("/org/gnome/SessionManager", MANAGER, "InhibitorRemoved")
+                        .unwrap()
+                        .append1(dbus::Path::new("/inhibitor/1").unwrap()),
+                );
+                next_call(interrupted);
+                // The input reaches the bus while the worker waits for the reply.
+                fire();
+                // Round trip on the same connection before stopping the daemon.
+                service
+                    .request_name("org.example.Barrier", false, false, true)
+                    .unwrap();
+            } else {
+                fire();
+                next_call(interrupted);
+            }
+            daemon.stop_daemon();
+        });
+        GnomeSource::new(true, true).run_with(
+            &stop,
+            || Ok(client.take().unwrap()),
+            |stop| stop.store(true, Ordering::Release),
+            Instant::now,
+            |update| {
+                if events.is_empty() {
+                    ready_tx.send(()).unwrap();
+                }
+                events.push(update);
+            },
+        );
+    });
+    assert_eq!(events[0].activity, Some(ready()));
+    assert_eq!(events[0].inhibition, Some(Inhibited));
+    assert_eq!(events.len(), 3, "{events:#?}");
+    assert_eq!(events[1].wake, Some(WakeEvent::IndependentInput));
+    assert!(matches!(
+        events[2].activity,
+        Some(ActivityObservation::Unavailable(_))
+    ));
+    assert!(matches!(events[2].inhibition, Some(Unavailable(_))));
+}

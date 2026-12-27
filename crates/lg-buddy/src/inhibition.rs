@@ -449,6 +449,66 @@ impl Inhibition {
         gate
     }
 
+    /// Keep a single source's original observations for replay after a queue
+    /// overflow. The first reading joins the preceding history. The first
+    /// change cancels a pending check even if the source then changes back.
+    pub(crate) fn retain_push_history(updates: &[AdapterUpdate], keep: &mut [bool]) {
+        use InhibitionStatus::{Clear, Inhibited};
+        let mut first_change = None;
+        let mut last = None;
+        let mut measured = None;
+        let mut release = None;
+        for (i, update) in updates.iter().enumerate() {
+            let Some(status) = &update.inhibition else {
+                continue;
+            };
+            match last {
+                None => keep[i] = true,
+                Some((_, previous)) if previous != status => {
+                    first_change.get_or_insert(i);
+                    if previous == &Inhibited && status == &Clear {
+                        release = Some(i);
+                    }
+                }
+                _ => {}
+            }
+            if matches!(status, Clear | Inhibited) {
+                measured = Some(i);
+            }
+            last = Some((i, status));
+        }
+        // The latest reading, release and final status determine diagnostics.
+        for i in [first_change, last.map(|(i, _)| i), measured, release]
+            .into_iter()
+            .flatten()
+        {
+            keep[i] = true;
+        }
+        // A retained Clear (including one in a combined observation) needs
+        // the start of its clear run and its actual predecessor. Otherwise
+        // dropping owner loss can turn recovery into a release.
+        let mut previous = None;
+        let mut start = None;
+        for (i, update) in updates.iter().enumerate() {
+            match update.inhibition {
+                Some(Clear) => {
+                    let beginning = *start.get_or_insert(i);
+                    if keep[i] {
+                        keep[beginning] = true;
+                        if let Some(j) = previous {
+                            keep[j] = true;
+                        }
+                    }
+                }
+                Some(_) => {
+                    previous = Some(i);
+                    start = None;
+                }
+                None => {}
+            }
+        }
+    }
+
     /// Apply observations even while the preference bypasses the final gate.
     pub fn apply(&mut self, update: &AdapterUpdate) {
         let Some(source) = self.sources.get_mut(&update.source) else {

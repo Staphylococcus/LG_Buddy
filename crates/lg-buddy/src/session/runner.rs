@@ -1314,7 +1314,7 @@ fn run_gamepad_activity_process(updates: UpdateSender, sender: RunnerSender, sto
 }
 
 enum RunnerMessage {
-    DesktopWakes(native::WakeBatch),
+    DesktopBatch(native::DesktopBatch),
     Update(AdapterUpdate),
     EligibilityChanged,
     SystemBlank {
