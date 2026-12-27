@@ -561,6 +561,7 @@ fn shared_disconnect_during_rearm_keeps_the_firing_and_reports_one_loss() {
 }
 
 struct PrivateSession {
+    reconnect: mpsc::Sender<String>,
     pause: mpsc::Sender<mpsc::Receiver<()>>,
     gate: Inhibition,
     service: Connection,
@@ -643,7 +644,7 @@ fn with_private_session(start: Instant, test: impl FnOnce(&mut PrivateSession)) 
     });
 }
 
-fn with_private_bus(start: Instant, test: impl FnOnce(&mut PrivateSession)) {
+fn private_bus() -> (PrivateDbusDaemon, Connection) {
     let daemon = PrivateDbusDaemon::start().unwrap();
     let service = Connection::new_address(daemon.address()).unwrap();
     for name in [
@@ -654,14 +655,20 @@ fn with_private_bus(start: Instant, test: impl FnOnce(&mut PrivateSession)) {
     ] {
         service.request_name(name, false, false, true).unwrap();
     }
-    let client = DbusSessionBusClient::new_address(daemon.address()).unwrap();
-    let mut client = Some(Box::new(client) as Box<dyn SessionBusClient + Send>);
+    (daemon, service)
+}
+
+fn with_private_bus(start: Instant, test: impl FnOnce(&mut PrivateSession)) {
+    let (daemon, service) = private_bus();
+    let address = Cell::new(daemon.address().to_owned());
+    let (reconnect, retries) = mpsc::channel();
     let (tx, updates) = mpsc::channel();
     let (pause, pauses) = mpsc::channel::<mpsc::Receiver<()>>();
     let clock_ms = std::sync::Arc::new(AtomicU64::new(0));
     std::thread::scope(|scope| {
         let source = GnomeSource::new(true, true);
         let mut session = PrivateSession {
+            reconnect,
             pause,
             gate: inhibition_gate(&source),
             service,
@@ -672,8 +679,18 @@ fn with_private_bus(start: Instant, test: impl FnOnce(&mut PrivateSession)) {
         scope.spawn(move || {
             source.run_with(
                 &AtomicBool::new(false),
-                || Ok(client.take().unwrap()),
-                |stop| stop.store(true, Ordering::Release),
+                || {
+                    let client = DbusSessionBusClient::new_address(&address.take())?;
+                    Ok(Box::new(client) as Box<dyn SessionBusClient + Send>)
+                },
+                |stop| match retries.try_recv() {
+                    Ok(next) => {
+                        // Advance through wait_for_retry without sleeping.
+                        clock_ms.fetch_add(2000, Ordering::AcqRel);
+                        address.set(next);
+                    }
+                    Err(_) => stop.store(true, Ordering::Release),
+                },
                 || start + Duration::from_millis(clock_ms.load(Ordering::Acquire)),
                 |update| {
                     let resume = pauses.try_recv().ok();
@@ -695,15 +712,20 @@ fn initial_inhibition_before_watch_registration_keeps_its_observation_time() {
         let watch = session.next_call("AddUserActiveWatch");
         let initial = session.next_call("IsInhibited");
         session.send(initial.method_return().append1(true));
-        session.wake_screen();
-        assert_eq!(session.receive().wake, Some(WakeEvent::WakeRequested));
-
-        session.clock_ms.store(500, Ordering::Release);
-        session.send(watch.method_return().append1(7u32));
         let snapshot = session.receive();
-        assert_eq!(snapshot.activity, Some(ready()));
+        assert_eq!(snapshot.activity, None);
         assert_eq!(snapshot.inhibition, Some(Inhibited));
         assert_eq!(snapshot.observed_at, start);
+        assert!(!session.gate.can_blank(start));
+
+        session.wake_screen();
+        assert_eq!(session.receive().wake, Some(WakeEvent::WakeRequested));
+        session.clock_ms.store(500, Ordering::Release);
+        session.send(watch.method_return().append1(7u32));
+        let activity = session.receive();
+        assert_eq!(activity.activity, Some(ready()));
+        assert_eq!(activity.inhibition, None);
+        assert_eq!(activity.observed_at, start + Duration::from_millis(500));
     });
 }
 
@@ -980,5 +1002,102 @@ fn mutter_recovery_keeps_inhibition_live_until_the_replacement_watch_reply() {
                 .append1(9u32),
         );
         assert!(!session.gate.maintained().allowed);
+    });
+}
+
+// Drive the real worker through transport loss and a new connection. Keep
+// Mutter pending until the runner has checked the automatic blank deadline.
+pub(crate) fn reconnect_with_pending_watch(start: Instant, mut apply: impl FnMut(AdapterUpdate)) {
+    with_private_session(start, |session| {
+        apply(session.receive());
+        let (daemon, service) = private_bus();
+        session.reconnect.send(daemon.address().to_owned()).unwrap();
+        session.clock_ms.store(7400, Ordering::Release);
+        session.daemon.stop_daemon();
+        let loss = session.receive();
+        assert!(matches!(
+            loss.activity,
+            Some(ActivityObservation::Unavailable(_))
+        ));
+        assert!(matches!(loss.inhibition, Some(Unavailable(_))));
+        apply(loss);
+        session.daemon = daemon;
+        session.service = service;
+
+        let watch = session.next_call("AddUserActiveWatch");
+        let initial = session.next_call("IsInhibited");
+        // An observed inhibitor change invalidates the first snapshot.
+        session.inhibitor_change("InhibitorAdded");
+        session.send(initial.method_return().append1(false));
+        let refresh = session.next_call("IsInhibited");
+        session.clock_ms.store(9600, Ordering::Release);
+        session.send(refresh.method_return().append1(true));
+        let inhibited = session.receive();
+        assert_eq!(inhibited.inhibition, Some(Inhibited), "{inhibited:?}");
+        assert_eq!(inhibited.activity, None, "{inhibited:?}");
+        assert_eq!(inhibited.observed_at, start + Duration::from_millis(9600));
+        apply(inhibited);
+
+        session.clock_ms.store(10200, Ordering::Release);
+        session.send(watch.method_return().append1(8u32));
+        let ready_update = session.receive();
+        assert_eq!(ready_update.activity, Some(ready()));
+        assert_eq!(ready_update.inhibition, None);
+        apply(ready_update);
+    });
+}
+
+#[test]
+fn malformed_signals_during_refresh_preserve_input_and_inhibition() {
+    let start = Instant::now();
+    with_private_session(start, |session| {
+        assert_eq!(session.receive().inhibition, Some(Inhibited));
+        let pending = session.refresh();
+        let stranger = Connection::new_address(session.daemon.address()).unwrap();
+        let malformed = Message::new_signal(
+            GNOME_IDLE_MONITOR_PATH,
+            GNOME_IDLE_MONITOR_INTERFACE,
+            "WatchFired",
+        )
+        .unwrap()
+        .append1(7i32);
+        stranger.channel().send(malformed).unwrap();
+        // Round trip before sending valid input from the real watch owner.
+        stranger
+            .request_name("org.example.Barrier", false, false, true)
+            .unwrap();
+        session.send(
+            Message::new_signal("/org/gnome/SessionManager", MANAGER, "InhibitorRemoved")
+                .unwrap()
+                .append1(1i32),
+        );
+        session.wake_screen();
+        let wake = session.receive();
+        assert_eq!(wake.wake, Some(WakeEvent::WakeRequested), "{wake:?}");
+        assert!(!session.gate.maintained().allowed);
+
+        session.clock_ms.store(100, Ordering::Release);
+        session.fire(7);
+        let input = session.receive();
+        assert_eq!(input.wake, Some(WakeEvent::IndependentInput), "{input:?}");
+        assert_eq!(input.activity, None);
+        assert_eq!(input.inhibition, None);
+        assert!(!session.gate.can_blank(start + Duration::from_millis(100)));
+        let rearm = session.next_call("AddUserActiveWatch");
+        session.send(rearm.method_return().append1(8u32));
+
+        session.clock_ms.store(200, Ordering::Release);
+        session.send(pending.method_return().append1(false));
+        let release = session.receive();
+        assert_eq!(release.inhibition, Some(Clear));
+        let at = start + Duration::from_millis(200);
+        assert_eq!(
+            session.gate.maintained().contributions[0]
+                .diagnostics
+                .last_release_at,
+            Some(at)
+        );
+        assert!(!session.gate.can_blank(at + Duration::from_secs(9)));
+        assert!(session.gate.can_blank(at + Duration::from_secs(10)));
     });
 }

@@ -160,14 +160,15 @@ impl<T> Capability<T> {
 struct Connection {
     activity: Capability<Activity>,
     manager: Capability<SessionManager>,
-    // Only the initial connection snapshot combines both readiness reports.
-    initial: Option<AdapterUpdate>,
+    // Bundle early watch readiness with the initial inhibition reading so
+    // the runner cannot start blanking partway through setup.
+    initial_activity: Option<AdapterUpdate>,
 }
 
 impl Connection {
     fn new(source: &GnomeSource, now: Instant) -> Self {
         Self {
-            initial: (source.activity.is_some() && source.inhibition.is_some())
+            initial_activity: (source.activity.is_some() && source.inhibition.is_some())
                 .then(|| AdapterUpdate::new(SourceId::Gnome, now)),
             activity: Capability::new(ACTIVITY_SIGNALS, source.activity.as_ref().map(|_| now)),
             manager: Capability::new(
@@ -183,7 +184,7 @@ impl Connection {
             state: ActivityState::Unknown,
             mode: ObservationMode::Push,
         });
-        self.report_status(update, publish);
+        self.report_activity(update, publish);
     }
 
     fn refresh(
@@ -225,7 +226,7 @@ impl Connection {
         self.activity.due = Some(at + RETRY);
         let mut loss = AdapterUpdate::new(SourceId::Gnome, at);
         loss.activity = Some(ActivityObservation::Unavailable(reason(err)));
-        self.report_status(loss, publish);
+        self.report_activity(loss, publish);
     }
 
     fn report_inhibition(
@@ -236,29 +237,23 @@ impl Connection {
     ) {
         let mut update = AdapterUpdate::new(SourceId::Gnome, at);
         update.inhibition = Some(status);
-        self.report_status(update, publish);
+        // A reconciled inhibition reading never depends on Mutter. Other
+        // native activity sources can already have an idle deadline.
+        update.activity = self
+            .initial_activity
+            .take()
+            .and_then(|pending| pending.activity);
+        publish(update);
     }
 
-    fn report_status(
-        &mut self,
-        mut update: AdapterUpdate,
-        publish: &mut impl FnMut(AdapterUpdate),
-    ) {
-        // Either request can complete first. Keep the inhibition timestamp
-        // when joining initial statuses, and never overwrite a later change.
-        if let Some(first) = self.initial.take() {
-            if first.activity.is_none() && first.inhibition.is_none() {
-                self.initial = Some(update);
+    fn report_activity(&mut self, update: AdapterUpdate, publish: &mut impl FnMut(AdapterUpdate)) {
+        if let Some(first) = self.initial_activity.take() {
+            if first.activity.is_none() {
+                self.initial_activity = Some(update);
                 return;
             }
-            if first.activity.is_some() && update.inhibition.is_some() {
-                update.activity = first.activity;
-            } else if first.inhibition.is_some() && update.activity.is_some() {
-                update.inhibition = first.inhibition;
-                update.observed_at = first.observed_at;
-            } else {
-                publish(first);
-            }
+            // Preserve a second observed change before the initial read.
+            publish(first);
         }
         publish(update);
     }

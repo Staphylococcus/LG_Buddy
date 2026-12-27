@@ -1002,3 +1002,36 @@ fn mutter_input_inside_lock_grace_while_is_inhibited_is_pending_does_not_restore
     assert_eq!(f.dispatcher.executor.on.len(), 1);
     assert!(!f.runner.engine.timed_power_off_pending());
 }
+
+#[test]
+fn reconnect_reconciles_inhibition_at_the_idle_deadline_while_mutter_is_pending() {
+    use crate::sources::desktop::gnome::worker_tests::reconnect_with_pending_watch;
+    let mut f = Fixture::with_sources(ScreenBackend::Auto, &[SourceId::Gnome, SourceId::Wayland]);
+    let mut checked = false;
+    reconnect_with_pending_watch(f.start, |update| {
+        let at = update.observed_at;
+        let lost = matches!(update.inhibition, Some(InhibitionStatus::Unavailable(_)));
+        let reconciled =
+            update.inhibition == Some(InhibitionStatus::Inhibited) && update.activity.is_none();
+        f.updates.send(update).unwrap();
+        f.runner
+            .process_ready(&mut io::sink(), &mut f.dispatcher, || at)
+            .unwrap();
+        if lost {
+            assert!(!f.runner.inhibition.as_ref().unwrap().blocks_blanking());
+        }
+        if reconciled {
+            // Wayland still permits an automatic blanking attempt.
+            assert!(f.runner.activity.evaluate(f.at(10)).native_available);
+            f.flush(10);
+            let gate = f.runner.inhibition.as_ref().unwrap();
+            let verdict = gate.diagnostics().expect("checked the idle deadline");
+            assert_eq!(verdict.evaluated_at, f.at(10));
+            assert!(!verdict.can_blank);
+            assert!(gate.blocks_blanking());
+            checked = true;
+        }
+    });
+    assert!(checked);
+    assert!(f.dispatcher.executor.off.is_empty());
+}

@@ -655,8 +655,15 @@ impl SessionBusClient for DbusSessionBusClient {
                     };
                     return Ok(Some(BusEvent::Reply(*call, reply)));
                 }
-            } else if let Some(signal) = self.matched_signal(message)? {
-                return Ok(Some(BusEvent::Signal(signal)));
+            } else {
+                // A signal with an unsupported body cannot match the protocol.
+                // Discard only that signal. A malformed method reply above
+                // still completes its own pending call with an error.
+                match self.matched_signal(message) {
+                    Ok(Some(signal)) => return Ok(Some(BusEvent::Signal(signal))),
+                    Ok(None) | Err(SessionBusError::UnexpectedReplyShape { .. }) => continue,
+                    Err(error) => return Err(error),
+                }
             }
         }
     }

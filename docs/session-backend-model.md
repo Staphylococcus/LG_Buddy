@@ -490,11 +490,15 @@ Current mapping:
 Notes:
 
 - GNOME activity requires GNOME Shell, `org.gnome.ScreenSaver`, and `org.gnome.Mutter.IdleMonitor`.
-- One GNOME worker owns the session bus connection. It reports the initial
-  state of both selected capabilities together. On disconnect, it processes
-  queued watch replies and signals in order without starting new requests,
-  then reports both capabilities unavailable in one update. It retries with
-  fresh subscriptions, owner lookups and a new watch.
+- One GNOME worker owns the session bus connection. At startup and reconnect,
+  it publishes the first reconciled inhibition reading as soon as it has it.
+  If Mutter has already answered, the same update includes activity status.
+  Otherwise the worker reports activity separately when Mutter answers.
+- The worker ignores signals with unsupported bodies and continues processing
+  pending calls. On disconnect, it processes queued watch replies and signals
+  in order without starting new requests, then reports both capabilities
+  unavailable in one update. It retries with fresh subscriptions, owner
+  lookups and a new watch.
 - A service failure affects only its own capability. GNOME activity works
   without SessionManager. With explicit Wayland activity, the GNOME worker
   subscribes only to inhibition and owner changes.
