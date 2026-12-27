@@ -7,8 +7,9 @@ use crate::inhibition::{
     InhibitionEvaluation, InhibitionState, InhibitionStatus, PushInhibition, PushInhibitionAdapter,
 };
 use crate::session_bus::{
-    get_name_owner, new_session_bus_client, parse_name_owner_changed_signal, BusMethodCall,
-    BusSignal, BusSignalMatch, BusValue, SessionBusClient, SessionBusError, DBUS_SERVICE_NAME,
+    get_name_owner, name_owner_call, new_session_bus_client, parse_name_owner_changed_signal,
+    BusMethodCall, BusSignal, BusSignalMatch, BusValue, SessionBusClient, SessionBusError,
+    DBUS_SERVICE_NAME,
 };
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
@@ -94,7 +95,6 @@ pub(super) struct SessionManager {
 pub(super) struct Snapshot {
     pub(super) observed_at: Instant,
     pub(super) status: InhibitionStatus,
-    pub(super) dirty: bool,
 }
 
 impl SessionManager {
@@ -110,44 +110,41 @@ impl SessionManager {
         }))
     }
 
-    pub(super) fn refresh(
-        &mut self,
+    pub(super) fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub(super) fn read(
+        owner: &str,
         bus: &mut impl SessionBusClient,
         now: &impl Fn() -> Instant,
-    ) -> Result<(), SessionBusError> {
-        let inhibited = bus
-            .call_method(
-                BusMethodCall::new(&self.owner, PATH, SERVICE, "IsInhibited")
-                    .with_body(vec![BusValue::U32(IDLE_FLAG)]),
-            )?
-            .single_bool()?;
+        mut dispatch: impl FnMut(&mut dyn SessionBusClient, BusSignal) -> bool,
+    ) -> Result<Option<Snapshot>, SessionBusError> {
+        let call = BusMethodCall::new(owner, PATH, SERVICE, "IsInhibited")
+            .with_body(vec![BusValue::U32(IDLE_FLAG)]);
+        let Some(reply) = bus.call_with_signals(call, &mut dispatch)? else {
+            return Ok(None);
+        };
+        let inhibited = reply.single_bool()?;
         let observed_at = now();
-        if get_name_owner(bus, SERVICE)? != self.owner {
+        let Some(current) = bus.call_with_signals(name_owner_call(SERVICE), &mut dispatch)? else {
+            return Ok(None);
+        };
+        if current.single_string()? != owner {
             return Err(owner_changed());
         }
-        self.pending = Some(Snapshot {
+        Ok(Some(Snapshot {
             observed_at,
             status: if inhibited {
                 InhibitionStatus::Inhibited
             } else {
                 InhibitionStatus::Clear
             },
-            dirty: false,
-        });
-        Ok(())
+        }))
     }
 
-    /// During a snapshot, coalesce invalidations until the shared worker has
-    /// dispatched the signals that arrived during the blocking calls.
-    pub(super) fn needs_refresh(&mut self, signal: &BusSignal) -> Result<bool, SessionBusError> {
-        if !changed(signal, &self.owner)? {
-            return Ok(false);
-        }
-        if let Some(snapshot) = &mut self.pending {
-            snapshot.dirty = true;
-            return Ok(false);
-        }
-        Ok(true)
+    pub(super) fn needs_refresh(&self, signal: &BusSignal) -> Result<bool, SessionBusError> {
+        changed(signal, &self.owner)
     }
 }
 

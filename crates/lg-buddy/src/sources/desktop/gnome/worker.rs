@@ -202,22 +202,42 @@ impl Connection {
         }
     }
 
+    fn draining_snapshot(&self) -> bool {
+        self.manager
+            .service
+            .as_ref()
+            .is_some_and(|m| m.pending.is_some())
+    }
+
     fn refresh(
         &mut self,
         bus: &mut impl SessionBusClient,
         now: &impl Fn() -> Instant,
+        publish: &mut impl FnMut(AdapterUpdate),
     ) -> Result<(), InhibitionStatus> {
         let unavailable = |err| InhibitionStatus::Unavailable(reason(err));
         self.manager.subscribe(bus).map_err(unavailable)?;
         if self.manager.service.is_none() {
             self.manager.service = SessionManager::connect(bus).map_err(unavailable)?;
         }
-        let manager = self
+        let owner = self
             .manager
             .service
-            .as_mut()
-            .ok_or(InhibitionStatus::Absent)?;
-        manager.refresh(bus, now).map_err(unavailable)
+            .as_ref()
+            .ok_or(InhibitionStatus::Absent)?
+            .owner()
+            .to_owned();
+        // Keep the ordinary dispatcher live while SessionManager replies.
+        // An owner loss removes the service and cancels this specific read.
+        let result = SessionManager::read(&owner, bus, now, |bus, signal| {
+            self.dispatch(bus, &signal, now(), publish);
+            self.manager.service.is_some() && bus.is_connected()
+        })
+        .map_err(unavailable)?;
+        if let Some(manager) = &mut self.manager.service {
+            manager.pending = result;
+        }
+        Ok(())
     }
 
     fn report_inhibition(
@@ -267,16 +287,18 @@ impl Connection {
                 self.initial_activity = None;
                 publish(update);
             }
-            if self.manager.due.is_some_and(|due| at >= due) {
+            // An inhibitor change before or after the reply schedules a fresh
+            // read. Finish draining this snapshot before starting the next one.
+            if self.manager.due.is_some_and(|due| at >= due) && !self.draining_snapshot() {
                 self.manager.due = None;
-                let result = self.refresh(bus, now);
+                let result = self.refresh(bus, now, publish);
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
+                if !bus.is_connected() {
+                    continue;
+                }
                 if let Err(status) = result {
-                    if !bus.is_connected() {
-                        continue;
-                    }
                     let at = now();
                     self.manager.service = None;
                     self.manager.due = Some(at + RETRY);
@@ -284,14 +306,8 @@ impl Connection {
                 }
             }
 
-            // A blocking read can queue signals for any of the three services.
-            // Route them through the ordinary dispatcher before accepting the reply.
-            let draining = self
-                .manager
-                .service
-                .as_ref()
-                .is_some_and(|m| m.pending.is_some());
-            let timeout = if draining {
+            // Drain signals queued behind the reply before accepting it.
+            let timeout = if self.draining_snapshot() {
                 DRAIN_INTERVAL
             } else {
                 GNOME_BUS_PROCESS_INTERVAL
@@ -306,9 +322,7 @@ impl Connection {
             } else if let Some(snapshot) =
                 self.manager.service.as_mut().and_then(|m| m.pending.take())
             {
-                if snapshot.dirty {
-                    self.manager.due = Some(at);
-                } else {
+                if self.manager.due.is_none() {
                     self.manager.due = Some(at + RECONCILE_INTERVAL);
                     self.report_inhibition(snapshot.status, snapshot.observed_at, publish);
                 }
@@ -319,7 +333,7 @@ impl Connection {
 
     fn dispatch(
         &mut self,
-        bus: &mut impl SessionBusClient,
+        bus: &mut dyn SessionBusClient,
         signal: &BusSignal,
         at: Instant,
         publish: &mut impl FnMut(AdapterUpdate),
@@ -342,7 +356,7 @@ impl Connection {
         if !bus.is_connected() {
             return;
         }
-        if let Some(manager) = &mut self.manager.service {
+        if let Some(manager) = &self.manager.service {
             match manager.needs_refresh(signal) {
                 Ok(true) => self.manager.due = Some(at),
                 Ok(false) => {}

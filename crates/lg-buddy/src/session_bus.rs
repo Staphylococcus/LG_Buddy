@@ -369,17 +369,19 @@ pub fn get_name_owner(
     bus: &mut impl SessionBusClient,
     name: &str,
 ) -> Result<String, SessionBusError> {
-    bus.call_method(
-        BusMethodCall::new(
-            DBUS_SERVICE_NAME,
-            DBUS_OBJECT_PATH,
-            DBUS_INTERFACE,
-            "GetNameOwner",
-        )
-        .with_body(vec![BusValue::String(name.to_string())]),
-    )?
-    .single_string()
-    .map(str::to_owned)
+    bus.call_method(name_owner_call(name))?
+        .single_string()
+        .map(str::to_owned)
+}
+
+pub(crate) fn name_owner_call(name: &str) -> BusMethodCall<'static> {
+    BusMethodCall::new(
+        DBUS_SERVICE_NAME,
+        DBUS_OBJECT_PATH,
+        DBUS_INTERFACE,
+        "GetNameOwner",
+    )
+    .with_body(vec![BusValue::String(name.to_owned())])
 }
 
 pub fn parse_name_owner_changed_signal(signal: &BusSignal) -> Option<NameOwnerChanged> {
@@ -420,6 +422,17 @@ pub trait SessionBusClient {
 
     fn name_has_owner(&mut self, name: &str) -> Result<bool, SessionBusError>;
     fn call_method(&mut self, call: BusMethodCall<'_>) -> Result<BusReply, SessionBusError>;
+
+    /// Dispatch subscribed signals while awaiting the reply. A dispatcher
+    /// that no longer needs the reply can return false to stop waiting.
+    fn call_with_signals(
+        &mut self,
+        call: BusMethodCall<'_>,
+        _dispatch: &mut dyn FnMut(&mut dyn SessionBusClient, BusSignal) -> bool,
+    ) -> Result<Option<BusReply>, SessionBusError> {
+        self.call_method(call).map(Some)
+    }
+
     fn add_signal_match(&mut self, rule: BusSignalMatch<'_>) -> Result<(), SessionBusError>;
     fn process(&mut self, timeout: Duration) -> Result<Option<BusSignal>, SessionBusError>;
 
@@ -456,6 +469,14 @@ impl<T: SessionBusClient + ?Sized> SessionBusClient for Box<T> {
 
     fn call_method(&mut self, call: BusMethodCall<'_>) -> Result<BusReply, SessionBusError> {
         (**self).call_method(call)
+    }
+
+    fn call_with_signals(
+        &mut self,
+        call: BusMethodCall<'_>,
+        dispatch: &mut dyn FnMut(&mut dyn SessionBusClient, BusSignal) -> bool,
+    ) -> Result<Option<BusReply>, SessionBusError> {
+        (**self).call_with_signals(call, dispatch)
     }
 
     fn add_signal_match(&mut self, rule: BusSignalMatch<'_>) -> Result<(), SessionBusError> {
@@ -539,27 +560,54 @@ impl SessionBusClient for DbusSessionBusClient {
     }
 
     fn call_method(&mut self, call: BusMethodCall<'_>) -> Result<BusReply, SessionBusError> {
-        let mut message =
-            DbusMessage::new_method_call(call.destination, call.path, call.interface, call.member)
-                .map_err(SessionBusError::Transport)?;
-        for value in call.body {
-            message = append_dbus_message_value(message, value)?;
-        }
-
         let reply = DbusBlockingSender::send_with_reply_and_block(
             &self.connection,
-            message,
+            method_message(call)?,
             self.method_call_timeout,
         )
         .map_err(|err| SessionBusError::Transport(err.to_string()))?;
 
-        Ok(BusReply::new(
-            reply
-                .get_items()
-                .into_iter()
-                .map(bus_value_from_dbus_message_item)
-                .collect::<Result<Vec<_>, _>>()?,
-        ))
+        method_reply(reply)
+    }
+
+    fn call_with_signals(
+        &mut self,
+        call: BusMethodCall<'_>,
+        dispatch: &mut dyn FnMut(&mut dyn SessionBusClient, BusSignal) -> bool,
+    ) -> Result<Option<BusReply>, SessionBusError> {
+        let member = call.member;
+        let serial = self
+            .connection
+            .channel()
+            .send(method_message(call)?)
+            .map_err(|_| SessionBusError::Transport(format!("could not send {member}")))?;
+        let deadline = Instant::now() + self.method_call_timeout;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(SessionBusError::Transport(format!(
+                    "timed out waiting for {member} reply after {:?}",
+                    self.method_call_timeout
+                )));
+            };
+            let Some(mut message) = self.next_message(remaining)? else {
+                continue;
+            };
+            if matches!(
+                message.msg_type(),
+                DbusMessageType::MethodReturn | DbusMessageType::Error
+            ) && message.get_reply_serial() == Some(serial)
+            {
+                message
+                    .as_result()
+                    .map_err(|err| SessionBusError::Transport(err.to_string()))?;
+                return method_reply(message).map(Some);
+            }
+            if let Some(signal) = self.matched_signal(message)? {
+                if !dispatch(self, signal) {
+                    return Ok(None);
+                }
+            }
+        }
     }
 
     fn add_signal_match(&mut self, rule: BusSignalMatch<'_>) -> Result<(), SessionBusError> {
@@ -587,27 +635,54 @@ impl SessionBusClient for DbusSessionBusClient {
             }
 
             let remaining = timeout.saturating_sub(elapsed);
-            let Some(message) = self
-                .connection
-                .channel()
-                .blocking_pop_message(remaining)
-                .map_err(|err| SessionBusError::Transport(err.to_string()))?
-            else {
+            let Some(message) = self.next_message(remaining)? else {
                 return Ok(None);
             };
-
-            if message.msg_type() != DbusMessageType::Signal {
-                continue;
-            }
-
-            let signal = bus_signal_from_dbus_message(message)?;
-            if self.signal_rules.is_empty()
-                || self.signal_rules.iter().any(|rule| rule.matches(&signal))
-            {
+            if let Some(signal) = self.matched_signal(message)? {
                 return Ok(Some(signal));
             }
         }
     }
+}
+
+impl DbusSessionBusClient {
+    fn next_message(&self, timeout: Duration) -> Result<Option<DbusMessage>, SessionBusError> {
+        self.connection
+            .channel()
+            .blocking_pop_message(timeout)
+            .map_err(|err| SessionBusError::Transport(err.to_string()))
+    }
+
+    fn matched_signal(&self, message: DbusMessage) -> Result<Option<BusSignal>, SessionBusError> {
+        if message.msg_type() != DbusMessageType::Signal {
+            return Ok(None);
+        }
+        let signal = bus_signal_from_dbus_message(message)?;
+        Ok((self.signal_rules.is_empty()
+            || self.signal_rules.iter().any(|rule| rule.matches(&signal)))
+        .then_some(signal))
+    }
+}
+
+fn method_message(call: BusMethodCall<'_>) -> Result<DbusMessage, SessionBusError> {
+    let mut message =
+        DbusMessage::new_method_call(call.destination, call.path, call.interface, call.member)
+            .map_err(SessionBusError::Transport)?;
+    for value in call.body {
+        message = append_dbus_message_value(message, value)?;
+    }
+
+    Ok(message)
+}
+
+fn method_reply(reply: DbusMessage) -> Result<BusReply, SessionBusError> {
+    Ok(BusReply::new(
+        reply
+            .get_items()
+            .into_iter()
+            .map(bus_value_from_dbus_message_item)
+            .collect::<Result<Vec<_>, _>>()?,
+    ))
 }
 
 fn append_dbus_message_value(

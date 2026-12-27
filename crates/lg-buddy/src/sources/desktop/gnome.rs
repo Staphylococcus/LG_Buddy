@@ -82,7 +82,7 @@ impl Activity {
 
     fn observe(
         &mut self,
-        bus: &mut impl SessionBusClient,
+        bus: &mut dyn SessionBusClient,
         signal: &BusSignal,
         mut publish: impl FnMut(WakeEvent),
     ) -> Result<(), GnomeSourceError> {
@@ -239,7 +239,7 @@ impl GnomeActivityWatch {
         Ok(watch)
     }
 
-    fn arm(&mut self, bus: &mut impl SessionBusClient) -> Result<(), GnomeSourceError> {
+    fn arm(&mut self, bus: &mut dyn SessionBusClient) -> Result<(), GnomeSourceError> {
         self.id = bus
             .call_method(BusMethodCall::new(
                 &self.owner,

@@ -498,10 +498,12 @@ Notes:
 - A service failure affects only its own capability. GNOME activity works
   without SessionManager. With explicit Wayland activity, the GNOME worker
   subscribes only to inhibition and owner changes.
-- The worker dispatches queued Mutter and ScreenSaver signals during
-  SessionManager refreshes. An inhibitor change during a read triggers a
-  fresh query before publication. Owner replacement drops the old contribution
-  before the worker reads the new owner, so recovery cannot imply a release.
+- While waiting for `IsInhibited` and owner validation, the worker timestamps
+  and dispatches incoming signals and rearms Mutter immediately. A slow reply
+  cannot move an input across the lock grace boundary. An inhibitor change
+  during a read triggers a fresh query before publication. Owner replacement
+  drops the old contribution before the worker reads the new owner, so recovery
+  cannot imply a release.
 - The worker rearms Mutter's one-shot user-active watch after each valid
   signal. Only the current owner and watch ID can report input. A counter
   reset on inhibitor release supplies no input event.

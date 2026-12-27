@@ -958,3 +958,47 @@ fn shared_gnome_worker_rearms_across_inhibition_changes_with_all_slots_full() {
         Some(Duration::from_millis(9670))
     );
 }
+
+#[test]
+fn mutter_input_inside_lock_grace_while_is_inhibited_is_pending_does_not_restore() {
+    use crate::sources::desktop::gnome::worker_tests::input_during_refresh;
+    let mut f = Fixture::new(ScreenBackend::Gnome);
+    let start = f.start;
+    let mut wake_times = Vec::new();
+    input_during_refresh(start, |update| {
+        let at = update.observed_at;
+        let initial = update.activity.is_some();
+        if update.wake == Some(WakeEvent::IndependentInput) {
+            wake_times.push(at - start);
+        }
+        f.updates.send(update).unwrap();
+        if initial {
+            f.runner
+                .sender
+                .send(RunnerMessage::SessionEvent {
+                    event: SessionEvent::Lock,
+                    source: EventSource::LinuxLogind,
+                    observed_at: start,
+                })
+                .unwrap();
+        }
+        f.runner
+            .process_ready(&mut io::sink(), &mut f.dispatcher, || at)
+            .unwrap();
+        if wake_times.len() < 2 {
+            assert!(f.dispatcher.executor.on.is_empty());
+            assert!(f.runner.engine.timed_power_off_pending());
+        }
+    });
+    assert_eq!(
+        wake_times,
+        [Duration::from_millis(800), Duration::from_millis(1300)]
+    );
+    let gate = f.runner.inhibition.as_ref().unwrap().maintained();
+    assert_eq!(
+        gate.contributions[0].diagnostics.last_release_at,
+        Some(start + Duration::from_millis(1200))
+    );
+    assert_eq!(f.dispatcher.executor.on.len(), 1);
+    assert!(!f.runner.engine.timed_power_off_pending());
+}
