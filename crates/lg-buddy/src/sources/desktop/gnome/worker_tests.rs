@@ -369,7 +369,7 @@ fn disconnect_during_refresh_reports_both_losses_then_reconnects_with_new_owners
 #[test]
 fn disconnecting_read_drains_buffered_input_before_the_shared_loss() {
     // The failed transport read leaves an earlier watch signal in libdbus.
-    // A subsequent process() can still dequeue it without a live connection.
+    // The worker can still dequeue it without a live connection.
     let first = script(
         &[true, false],
         [
@@ -561,6 +561,7 @@ fn shared_disconnect_during_rearm_keeps_the_firing_and_reports_one_loss() {
 }
 
 struct PrivateSession {
+    pause: mpsc::Sender<mpsc::Receiver<()>>,
     gate: Inhibition,
     service: Connection,
     daemon: PrivateDbusDaemon,
@@ -601,6 +602,17 @@ impl PrivateSession {
         );
     }
 
+    fn wake_screen(&self) {
+        self.send(
+            Message::new_signal(
+                GNOME_SCREEN_SAVER_PATH,
+                GNOME_SCREEN_SAVER_INTERFACE,
+                "WakeUpScreen",
+            )
+            .unwrap(),
+        );
+    }
+
     fn inhibitor_change(&self, member: &str) {
         self.send(
             Message::new_signal("/org/gnome/SessionManager", MANAGER, member)
@@ -622,6 +634,16 @@ impl PrivateSession {
 }
 
 fn with_private_session(start: Instant, test: impl FnOnce(&mut PrivateSession)) {
+    with_private_bus(start, |session| {
+        let watch = session.next_call("AddUserActiveWatch");
+        session.send(watch.method_return().append1(7u32));
+        let initial = session.next_call("IsInhibited");
+        session.send(initial.method_return().append1(true));
+        test(session);
+    });
+}
+
+fn with_private_bus(start: Instant, test: impl FnOnce(&mut PrivateSession)) {
     let daemon = PrivateDbusDaemon::start().unwrap();
     let service = Connection::new_address(daemon.address()).unwrap();
     for name in [
@@ -635,10 +657,12 @@ fn with_private_session(start: Instant, test: impl FnOnce(&mut PrivateSession)) 
     let client = DbusSessionBusClient::new_address(daemon.address()).unwrap();
     let mut client = Some(Box::new(client) as Box<dyn SessionBusClient + Send>);
     let (tx, updates) = mpsc::channel();
+    let (pause, pauses) = mpsc::channel::<mpsc::Receiver<()>>();
     let clock_ms = std::sync::Arc::new(AtomicU64::new(0));
     std::thread::scope(|scope| {
         let source = GnomeSource::new(true, true);
         let mut session = PrivateSession {
+            pause,
             gate: inhibition_gate(&source),
             service,
             daemon,
@@ -652,23 +676,34 @@ fn with_private_session(start: Instant, test: impl FnOnce(&mut PrivateSession)) 
                 |stop| stop.store(true, Ordering::Release),
                 || start + Duration::from_millis(clock_ms.load(Ordering::Acquire)),
                 |update| {
+                    let resume = pauses.try_recv().ok();
                     let _ = tx.send(update);
+                    if let Some(resume) = resume {
+                        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
                 },
             );
         });
-        session.send(
-            session
-                .next_call("AddUserActiveWatch")
-                .method_return()
-                .append1(7u32),
-        );
-        session.send(
-            session
-                .next_call("IsInhibited")
-                .method_return()
-                .append1(true),
-        );
         test(&mut session);
+    });
+}
+
+#[test]
+fn initial_inhibition_before_watch_registration_keeps_its_observation_time() {
+    let start = Instant::now();
+    with_private_bus(start, |session| {
+        let watch = session.next_call("AddUserActiveWatch");
+        let initial = session.next_call("IsInhibited");
+        session.send(initial.method_return().append1(true));
+        session.wake_screen();
+        assert_eq!(session.receive().wake, Some(WakeEvent::WakeRequested));
+
+        session.clock_ms.store(500, Ordering::Release);
+        session.send(watch.method_return().append1(7u32));
+        let snapshot = session.receive();
+        assert_eq!(snapshot.activity, Some(ready()));
+        assert_eq!(snapshot.inhibition, Some(Inhibited));
+        assert_eq!(snapshot.observed_at, start);
     });
 }
 
@@ -846,6 +881,104 @@ fn a_pending_rearm_does_not_block_a_new_refresh_or_drop_inhibition_on_failure() 
             Some(ActivityObservation::Unavailable(_))
         ));
         assert_eq!(loss.inhibition, None);
+        assert!(!session.gate.maintained().allowed);
+    });
+}
+
+#[test]
+fn disconnect_drains_the_rearm_reply_before_its_watch_firing() {
+    let start = Instant::now();
+    with_private_session(start, |session| {
+        assert_eq!(session.receive().inhibition, Some(Inhibited));
+        session.clock_ms.store(500, Ordering::Release);
+        session.fire(7);
+        assert_eq!(session.receive().wake, Some(WakeEvent::IndependentInput));
+        let rearm = session.next_call("AddUserActiveWatch");
+
+        // Pause the dispatcher at an observed ScreenSaver signal. The next
+        // read will encounter both the watch reply and its firing at EOF.
+        let (resume, wait) = mpsc::channel();
+        session.pause.send(wait).unwrap();
+        session.wake_screen();
+        assert_eq!(session.receive().wake, Some(WakeEvent::WakeRequested));
+        session.send(rearm.method_return().append1(8u32));
+        session.clock_ms.store(1200, Ordering::Release);
+        session.fire(8);
+        session
+            .service
+            .request_name("org.example.Barrier", false, false, true)
+            .unwrap();
+        session.daemon.stop_daemon();
+        resume.send(()).unwrap();
+
+        let input = session.receive();
+        assert_eq!(input.wake, Some(WakeEvent::IndependentInput), "{input:?}");
+        assert_eq!(input.observed_at, start + Duration::from_millis(1200));
+        let loss = session.receive();
+        assert!(matches!(
+            loss.activity,
+            Some(ActivityObservation::Unavailable(_))
+        ));
+        assert!(matches!(loss.inhibition, Some(Unavailable(_))));
+        assert_eq!(
+            session.updates.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    });
+}
+
+#[test]
+fn mutter_recovery_keeps_inhibition_live_until_the_replacement_watch_reply() {
+    let start = Instant::now();
+    with_private_session(start, |session| {
+        assert_eq!(session.receive().inhibition, Some(Inhibited));
+        let query = session.refresh();
+        session.send(query.method_return().append1(false));
+        assert_eq!(session.receive().inhibition, Some(Clear));
+        session.clock_ms.store(11000, Ordering::Release);
+        assert!(session.gate.can_blank(start + Duration::from_secs(11)));
+
+        session.inhibitor_change("InhibitorAdded");
+        let inhibit = session.next_call("IsInhibited");
+        session
+            .service
+            .release_name(GNOME_IDLE_MONITOR_NAME)
+            .unwrap();
+        let loss = session.receive();
+        assert!(matches!(
+            loss.activity,
+            Some(ActivityObservation::Unavailable(_))
+        ));
+        assert_eq!(loss.inhibition, None);
+        session
+            .service
+            .request_name(GNOME_IDLE_MONITOR_NAME, false, false, true)
+            .unwrap();
+        let watch = session.next_call("AddUserActiveWatch");
+
+        // Require reconciliation before permitting the watch reply.
+        session.clock_ms.store(11200, Ordering::Release);
+        session.send(inhibit.method_return().append1(true));
+        let update = session.receive();
+        assert_eq!(update.inhibition, Some(Inhibited), "{update:?}");
+        assert_eq!(update.activity, None);
+        assert_eq!(update.observed_at, start + Duration::from_millis(11200));
+        assert!(!session.gate.can_blank(start + Duration::from_millis(11500)));
+
+        session.clock_ms.store(11800, Ordering::Release);
+        session.send(watch.method_return().append1(8u32));
+        assert_eq!(session.receive().activity, Some(ready()));
+        session.fire(7);
+        session.wake_screen();
+        assert_eq!(session.receive().wake, Some(WakeEvent::WakeRequested));
+        session.fire(8);
+        assert_eq!(session.receive().wake, Some(WakeEvent::IndependentInput));
+        session.send(
+            session
+                .next_call("AddUserActiveWatch")
+                .method_return()
+                .append1(9u32),
+        );
         assert!(!session.gate.maintained().allowed);
     });
 }

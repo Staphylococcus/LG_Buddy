@@ -491,17 +491,18 @@ Notes:
 
 - GNOME activity requires GNOME Shell, `org.gnome.ScreenSaver`, and `org.gnome.Mutter.IdleMonitor`.
 - One GNOME worker owns the session bus connection. It reports the initial
-  state of both selected capabilities together. On disconnect, it reports both
-  capabilities unavailable in one update. If a method call detects the loss,
-  the worker drains earlier input first. It retries with fresh subscriptions,
-  owner lookups and a new watch.
+  state of both selected capabilities together. On disconnect, it processes
+  queued watch replies and signals in order without starting new requests,
+  then reports both capabilities unavailable in one update. It retries with
+  fresh subscriptions, owner lookups and a new watch.
 - A service failure affects only its own capability. GNOME activity works
   without SessionManager. With explicit Wayland activity, the GNOME worker
   subscribes only to inhibition and owner changes.
-- The worker handles signals, Mutter rearm replies, `IsInhibited` replies and
-  owner validation in one event loop. It tracks each request by its D-Bus
-  serial and deadline. It timestamps input and inhibition readings as they
-  arrive, so neither request has to wait for the other to finish.
+- The worker handles signals, Mutter watch registration and rearming,
+  `IsInhibited` replies and SessionManager owner validation in one event loop.
+  It tracks each request by its D-Bus serial and deadline and timestamps
+  readings as they arrive. During Mutter recovery, the worker continues to
+  reconcile inhibition while it waits for the replacement watch.
 - An inhibitor change during a read triggers a fresh query before publication.
   Owner replacement drops the old contribution before the worker reads the
   new owner, so recovery cannot imply a release.
