@@ -494,6 +494,11 @@ Notes:
 
 - GNOME activity requires GNOME Shell, `org.gnome.ScreenSaver`, and `org.gnome.Mutter.IdleMonitor`.
 - One GNOME worker collects observations on a single session bus connection.
+  The source exposes activity and inhibition handles across reconnects.
+  The worker routes events, coordinates release and publishes updates.
+  Its activity component decides when to request a watch or measurement.
+  Mutter owns watch IDs and idle reads, ScreenSaver validates provider wakes,
+  and SessionManager validates inhibition snapshots.
   At startup and reconnect, each capability reports its own readiness or
   failure as soon as the worker observes it. Neither waits for the other.
 - The worker records watch status and validated SessionManager readings with
@@ -501,10 +506,11 @@ Notes:
   that state. Each update carries only the fields for that observation.
   Input and provider wakes belong to one event. Later readings never replay them.
 - The worker ignores signals with unsupported bodies and continues processing
-  pending calls. On disconnect, it processes queued watch replies and signals
-  in order without starting new requests, then reports both capabilities
-  unavailable in one update. A queued Mutter owner loss invalidates its
-  watch IDs and pending registration immediately, even during this drain.
+  pending calls. On disconnect, it drains queued signals and the current
+  watch registration reply in order. It stops polling idle reads, inhibition
+  queries and cleanup replies, then reports both capabilities unavailable
+  in one update before completing outstanding pulls. A queued Mutter owner
+  loss invalidates its watch IDs and pending registration even during this drain.
   The worker retries with fresh subscriptions, owner lookups and new watches.
 - A service failure affects only its own capability. GNOME activity works
   without SessionManager. With explicit Wayland activity, the GNOME worker
@@ -539,6 +545,8 @@ Notes:
   measurements and inhibitor release never emit a wake.
 - For an independent input request the worker reuses a live watch or arms
   one at the requested threshold, even while the runner waits for the TV.
+  It rechecks the deadline before waiting for bus traffic so a service lookup
+  that reaches the threshold adds no extra wait.
   Earlier input retains its receipt time and leaves the request pending.
 - Confirmed inhibition switches activity to `PushWithPull`. Losing
   SessionManager leaves the activity mode intact. The engine decides whether
@@ -696,12 +704,12 @@ The code split is:
     events; one-shot commands use the same assembly with a finite lifetime
 - `crates/lg-buddy/src/session/gamepad/`
   - desktop-independent auxiliary input discovery and activity observations
-- `crates/lg-buddy/src/sources/desktop/gnome.rs`
-  - Mutter activity watches and ScreenSaver signal validation and mapping
-- `crates/lg-buddy/src/sources/desktop/gnome/worker.rs`
-  - shared bus lifecycle, signal dispatch, reconciliation and publication
-- `crates/lg-buddy/src/sources/desktop/gnome/inhibition.rs`
-  - SessionManager subscriptions, owner checks and inhibition snapshots
+- `crates/lg-buddy/src/sources/desktop/gnome/`
+  - `source.rs` exposes the capabilities and runs the reconnect loop
+  - `worker.rs` routes events and coordinates publication across capabilities
+  - `activity.rs` coordinates watch requests and pull completion
+  - `mutter.rs`, `screen_saver.rs` and `inhibition.rs` handle their respective protocols
+  - `state.rs` reconciles observations without bus I/O
 - `crates/lg-buddy/src/sources/desktop/wayland.rs`
   - native Wayland registry, seat, idle-notification, and activity mapping
 - `crates/lg-buddy/src/sources/linux/dpms.rs`

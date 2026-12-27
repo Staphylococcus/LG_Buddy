@@ -1,109 +1,22 @@
-//! Mutter protocol and the requests that the GNOME worker services between bus events.
-use super::state::Observation;
+//! Mutter IdleMonitor protocol. Registration and cleanup always target the
+//! unique owner that issued the watch IDs.
 use super::{
     GnomeSourceError, GNOME_IDLE_MONITOR_INTERFACE, GNOME_IDLE_MONITOR_NAME,
     GNOME_IDLE_MONITOR_PATH,
 };
 use crate::config::DEFAULT_IDLE_TIMEOUT;
-use crate::session::activity::{ActivityState, PullActivity, PushActivity};
 use crate::session_bus::{
     get_name_owner, parse_name_owner_changed_signal, BusCall, BusMethodCall, BusReply, BusSignal,
     BusValue, PendingCall, SessionBusClient, SessionBusError, DBUS_SERVICE_NAME,
-};
-use crate::sources::desktop::{PullOutcome, PullRequest};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
 };
 use std::time::{Duration, Instant};
 
 pub(super) const DEFAULT_INTERVAL: Duration = Duration::from_secs(DEFAULT_IDLE_TIMEOUT);
 
-#[derive(Default)]
-pub(super) struct ActivityHandle {
-    available: AtomicBool,
-    requests: Mutex<Requests>,
-}
-
-#[derive(Default)]
-struct Requests {
-    interval: Option<Duration>,
-    input_from: Option<Instant>,
-    query: Option<PullRequest>,
-}
-
-impl PushActivity for ActivityHandle {
-    fn is_available(&self) -> bool {
-        self.available.load(Ordering::Acquire)
-    }
-
-    fn set_idle_interval(&self, interval: Duration) {
-        self.requests.lock().unwrap().interval = Some(interval);
-    }
-
-    fn watch_next_input(&self, at: Instant) {
-        self.requests.lock().unwrap().input_from = Some(at);
-    }
-
-    fn cancel_input_watch(&self) {
-        self.requests.lock().unwrap().input_from = None;
-    }
-}
-
-impl PullActivity for ActivityHandle {
-    fn is_available(&self) -> bool {
-        PushActivity::is_available(self)
-    }
-
-    fn query(&self, request: PullRequest) {
-        let mut requests = self.requests.lock().unwrap();
-        if !self.available.load(Ordering::Acquire) {
-            request.complete(PullOutcome::Failed);
-        } else if let Some(old) = requests.query.replace(request) {
-            old.complete(PullOutcome::Cancelled);
-        }
-    }
-}
-
-impl ActivityHandle {
-    pub(super) fn set_available(&self, available: bool) {
-        self.available.store(available, Ordering::Release);
-    }
-
-    pub(super) fn fail_queued_query(&self) {
-        if let Some(request) = self.take_query() {
-            request.complete(PullOutcome::Failed);
-        }
-    }
-
-    pub(super) fn interval(&self) -> Duration {
-        self.requests
-            .lock()
-            .unwrap()
-            .interval
-            .unwrap_or(DEFAULT_INTERVAL)
-    }
-
-    pub(super) fn input_from(&self) -> Option<Instant> {
-        self.requests.lock().unwrap().input_from
-    }
-
-    fn received_input(&self, at: Instant) {
-        let mut requests = self.requests.lock().unwrap();
-        if requests.input_from.is_some_and(|from| at >= from) {
-            requests.input_from = None;
-        }
-    }
-
-    fn take_query(&self) -> Option<PullRequest> {
-        self.requests.lock().unwrap().query.take()
-    }
-}
-
 /// The probe and the worker install the same pair, targeting one unique owner.
 /// The idle watch persists. Only the input watch can be consumed.
 pub(super) struct Watches {
-    pub(super) owner: String,
+    owner: String,
     interval: Duration,
     idle: Option<u32>,
     input: Option<u32>,
@@ -152,9 +65,7 @@ impl Watches {
         }
     }
 
-    pub(super) fn registration_id(
-        reply: Result<BusReply, SessionBusError>,
-    ) -> Result<u32, GnomeSourceError> {
+    fn registration_id(reply: Result<BusReply, SessionBusError>) -> Result<u32, GnomeSourceError> {
         let id = reply.and_then(|r| r.single_u32()).map_err(watch_error)?;
         if id == 0 {
             return Err(GnomeSourceError::Failed(
@@ -181,7 +92,7 @@ impl Watches {
         Self::method(&self.owner, "GetIdletime")
     }
 
-    pub(super) fn removal(owner: &str, id: u32) -> BusMethodCall<'_> {
+    fn removal(owner: &str, id: u32) -> BusMethodCall<'_> {
         Self::method(owner, "RemoveWatch").with_body(vec![BusValue::U32(id)])
     }
 
@@ -232,93 +143,45 @@ fn watch_error(err: SessionBusError) -> GnomeSourceError {
     GnomeSourceError::Failed(format!("failed to watch Mutter user activity: {err}"))
 }
 
-pub(super) struct Activity {
-    pub(super) watches: Watches,
-    pub(super) registration: Option<PendingCall>,
-    // Idle can fire while Mutter still owes us the initial input ID.
-    initial: Option<ActivityState>,
-    pub(super) want_input: bool,
-    pub(super) measurement: Option<Measurement>,
+pub(super) struct Mutter {
+    watches: Watches,
+    registration: Option<PendingCall>,
 }
 
-pub(super) struct Measurement {
-    pub(super) request: PullRequest,
-    pub(super) phase: Phase,
-}
-
-pub(super) enum Phase {
-    Arming,
-    Reading(PendingCall),
-    Received {
-        at: Instant,
-        last: Option<Instant>,
-        retry_at: Instant,
-    },
-}
-
-impl Measurement {
-    pub(super) fn received(at: Instant, reply: Result<BusReply, SessionBusError>) -> Phase {
-        let last = reply
-            .and_then(|r| r.single_u64())
-            .ok()
-            .and_then(|ms| at.checked_sub(Duration::from_millis(ms)));
-        Phase::Received {
-            at,
-            last,
-            retry_at: at,
-        }
-    }
-}
-
-impl Activity {
-    pub(super) fn new(watches: Watches) -> Self {
-        Self {
-            watches,
+impl Mutter {
+    pub(super) fn connect(
+        bus: &mut impl SessionBusClient,
+        interval: Duration,
+    ) -> Result<Self, GnomeSourceError> {
+        Ok(Self {
+            watches: Watches::resolve(bus, interval)?,
             registration: None,
-            initial: Some(ActivityState::Unknown),
-            want_input: false,
-            measurement: None,
-        }
+        })
     }
 
-    // While draining a disconnected bus, invalidate the old owner's IDs
-    // and pending reply without completing a pull before the shared loss.
-    pub(super) fn invalidate_watches(&mut self) {
-        self.registration = None;
-        self.watches.idle = None;
-        self.watches.input = None;
+    pub(super) fn registration(&self) -> Option<PendingCall> {
+        self.registration
     }
 
-    pub(super) fn take_ready(&mut self) -> Option<ActivityState> {
-        self.watches.input?;
-        self.initial.take()
+    pub(super) fn armed(&self) -> bool {
+        self.watches.input.is_some()
+    }
+
+    pub(super) fn can_arm(&self) -> bool {
+        !self.armed() && self.registration.is_none()
     }
 
     pub(super) fn observe(
         &mut self,
         signal: &BusSignal,
-        at: Instant,
-        handle: &ActivityHandle,
-    ) -> Result<Option<Observation>, GnomeSourceError> {
-        match self.watches.observe(signal)? {
-            Some(Firing::Input) => {
-                handle.received_input(at);
-                Ok(Some(Observation::Input))
-            }
-            Some(Firing::Idle(interval)) => {
-                let reading = ActivityState::LastActiveAt(at - interval);
-                if let Some(initial) = &mut self.initial {
-                    *initial = reading;
-                    return Ok(None);
-                }
-                self.want_input = true;
-                Ok(Some(Observation::Watch(Ok(reading))))
-            }
-            None => Ok(None),
-        }
+    ) -> Result<Option<Firing>, GnomeSourceError> {
+        self.watches.observe(signal)
     }
 
-    fn arm(&mut self, bus: &mut dyn SessionBusClient) -> Result<(), GnomeSourceError> {
+    pub(super) fn ensure_watches(
+        &mut self,
+        bus: &mut dyn SessionBusClient,
+    ) -> Result<(), GnomeSourceError> {
         while self.registration.is_none() {
             let Some(call) = self.watches.registration() else {
                 break;
@@ -331,68 +194,87 @@ impl Activity {
         Ok(())
     }
 
-    pub(super) fn finish_query(&mut self, outcome: PullOutcome) {
-        if let Some(m) = self.measurement.take() {
-            m.request.complete(outcome);
+    pub(super) fn registered(
+        &mut self,
+        reply: Result<BusReply, SessionBusError>,
+    ) -> Result<(), GnomeSourceError> {
+        // A timeout ends local waiting only. Keep the serial for removal.
+        if !matches!(reply, Err(SessionBusError::ReplyTimeout(_))) {
+            self.registration = None;
+        }
+        self.watches.accept(reply)
+    }
+
+    pub(super) fn measure(
+        &self,
+        bus: &mut dyn SessionBusClient,
+        now: &impl Fn() -> Instant,
+    ) -> IdleRead {
+        match bus.start_call(self.watches.idle_time()) {
+            Ok(BusCall::Pending(call)) => IdleRead::Pending(call),
+            Ok(BusCall::Ready(reply)) => IdleRead::received(now(), Ok(reply)),
+            Err(err) => IdleRead::received(now(), Err(err)),
+        }
+    }
+}
+
+pub(super) enum IdleRead {
+    Pending(PendingCall),
+    Received { at: Instant, last: Option<Instant> },
+}
+
+impl IdleRead {
+    pub(super) fn received(at: Instant, reply: Result<BusReply, SessionBusError>) -> Self {
+        let last = reply
+            .and_then(|r| r.single_u64())
+            .ok()
+            .and_then(|ms| at.checked_sub(Duration::from_millis(ms)));
+        Self::Received { at, last }
+    }
+}
+
+/// A peer can relinquish the service name without closing its connection.
+/// Keep matching late IDs for removal, never for input or another timeout.
+#[derive(Default)]
+pub(super) struct RetiredWatches(Vec<(PendingCall, String)>);
+
+impl RetiredWatches {
+    pub(super) fn retire(&mut self, bus: &mut dyn SessionBusClient, monitor: Mutter) {
+        for remove in monitor.watches.removals() {
+            let _ = bus.start_call(remove);
+        }
+        if let Some(call) = monitor.registration {
+            self.0.push((call.for_cleanup(), monitor.watches.owner));
         }
     }
 
-    pub(super) fn pending_read(&self) -> Option<PendingCall> {
-        match self.measurement.as_ref()?.phase {
-            Phase::Reading(call) => Some(call),
-            _ => None,
-        }
+    pub(super) fn pending(&self) -> impl Iterator<Item = PendingCall> + '_ {
+        self.0.iter().map(|(call, _)| *call)
     }
 
-    pub(super) fn measurement_due(&self) -> Option<Instant> {
-        match self.measurement.as_ref()?.phase {
-            Phase::Received { retry_at, .. } => Some(retry_at),
-            _ => None,
-        }
+    pub(super) fn owner_gone(&mut self, name: &str) {
+        self.0.retain(|(_, owner)| owner != name);
     }
 
-    pub(super) fn service_requests(
+    pub(super) fn reply(
         &mut self,
         bus: &mut dyn SessionBusClient,
-        handle: &ActivityHandle,
-        needs_pull: bool,
-        now: &impl Fn() -> Instant,
-    ) -> Result<(), GnomeSourceError> {
-        if let Some(request) = handle.take_query() {
-            self.finish_query(PullOutcome::Cancelled);
-            self.measurement = Some(Measurement {
-                request,
-                phase: Phase::Arming,
-            });
+        call: PendingCall,
+        reply: Result<BusReply, SessionBusError>,
+    ) {
+        // Initial ScreenSaver lookup can buffer a reply before retirement.
+        if matches!(reply, Err(SessionBusError::ReplyTimeout(_))) {
+            return;
         }
-        if !needs_pull
-            || self
-                .measurement
-                .as_ref()
-                .is_some_and(|m| m.request.is_cancelled())
+        if let Some(index) = self
+            .0
+            .iter()
+            .position(|(old, _)| *old == call.for_cleanup())
         {
-            self.finish_query(PullOutcome::Unchanged);
+            let (_, owner) = self.0.swap_remove(index);
+            if let Ok(id) = Watches::registration_id(reply) {
+                let _ = bus.start_call(Watches::removal(&owner, id));
+            }
         }
-        let measuring = matches!(
-            self.measurement.as_ref().map(|m| &m.phase),
-            Some(Phase::Arming)
-        );
-        if self.initial.is_some()
-            || self.want_input
-            || measuring
-            || handle.input_from().is_some_and(|at| at <= now())
-        {
-            self.arm(bus)?;
-            self.want_input = false;
-        }
-        if measuring && self.registration.is_none() {
-            let reply = bus.start_call(self.watches.idle_time());
-            self.measurement.as_mut().unwrap().phase = match reply {
-                Ok(BusCall::Pending(call)) => Phase::Reading(call),
-                Ok(BusCall::Ready(reply)) => Measurement::received(now(), Ok(reply)),
-                Err(err) => Measurement::received(now(), Err(err)),
-            };
-        }
-        Ok(())
     }
 }

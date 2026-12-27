@@ -2,10 +2,14 @@ pub mod inhibition;
 pub(crate) mod probe;
 pub(crate) mod readiness;
 
+mod activity;
 mod mutter;
+mod screen_saver;
+use screen_saver::TrustedScreenSaverSignals;
+mod source;
 mod state;
 mod worker;
-pub(crate) use worker::GnomeSource;
+pub(crate) use source::GnomeSource;
 
 use std::fmt;
 use std::time::Duration;
@@ -16,6 +20,11 @@ use crate::session_bus::{
     BusValue, SessionBusClient, SessionBusError, DBUS_INTERFACE, DBUS_OBJECT_PATH,
     DBUS_SERVICE_NAME,
 };
+
+const RETRY: Duration = Duration::from_secs(2);
+fn reason(error: impl std::fmt::Display) -> String {
+    error.to_string().chars().take(512).collect()
+}
 
 const GNOME_BUS_PROCESS_INTERVAL: Duration = Duration::from_millis(50);
 const GNOME_MONITOR_TEST_TIMEOUT_SECS_ENV: &str = "LG_BUDDY_GNOME_MONITOR_TEST_TIMEOUT_SECS";
@@ -137,37 +146,16 @@ fn subscribe_to_gnome_signals(bus: &mut impl SessionBusClient) -> Result<(), Ses
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TrustedScreenSaverSignals {
-    owner: Option<String>,
-}
+// Keep successful matches if the next subscription or service lookup fails.
+struct Subscriptions(std::array::IntoIter<BusSignalMatch<'static>, 2>);
 
-impl TrustedScreenSaverSignals {
-    fn new(owner: Option<String>) -> Self {
-        Self { owner }
-    }
-
-    fn owner_change(signal: &BusSignal) -> Option<crate::session_bus::NameOwnerChanged> {
-        if !OWNER_CHANGES.matches(signal) {
-            return None;
+impl Subscriptions {
+    fn install(&mut self, bus: &mut impl SessionBusClient) -> Result<(), SessionBusError> {
+        while let Some(rule) = self.0.as_slice().first() {
+            bus.add_signal_match(*rule)?;
+            self.0.next();
         }
-        parse_name_owner_changed_signal(signal)
-            .filter(|change| change.name == GNOME_SCREEN_SAVER_NAME)
-    }
-
-    fn observe(&mut self, signal: &BusSignal) -> Option<SessionEvent> {
-        if let Some(change) = Self::owner_change(signal) {
-            if change.old_owner == self.owner {
-                self.owner = change.new_owner;
-            }
-            return None;
-        }
-
-        if self.owner.is_none() || signal.sender.as_deref() != self.owner.as_deref() {
-            return None;
-        }
-
-        map_screen_saver_signal(signal)
+        Ok(())
     }
 }
 
