@@ -503,8 +503,9 @@ Notes:
 - The worker ignores signals with unsupported bodies and continues processing
   pending calls. On disconnect, it processes queued watch replies and signals
   in order without starting new requests, then reports both capabilities
-  unavailable in one update. It retries with fresh subscriptions, owner
-  lookups and new watches.
+  unavailable in one update. A queued Mutter owner loss invalidates its
+  watch IDs and pending registration immediately, even during this drain.
+  The worker retries with fresh subscriptions, owner lookups and new watches.
 - A service failure affects only its own capability. GNOME activity works
   without SessionManager. With explicit Wayland activity, the GNOME worker
   subscribes only to inhibition and owner changes.
@@ -528,8 +529,10 @@ Notes:
   probe uses the default interval and removes every watch it acquired.
   If Mutter gives up its bus name while the connection stays open, the worker
   asks the original unique owner to remove live watches before retrying.
-  It keeps outstanding registration calls until reply or timeout so it can
-  remove late watch IDs on that owner without delaying replacement watches.
+  A local timeout ends the wait for registration. The worker keeps the
+  request serial for cleanup until the owner replies or its connection
+  closes. A late reply triggers removal of the returned watch on the original
+  owner without delaying replacement watches.
 - The first input consumes the one-shot watch. During ordinary activity the
   worker waits for idle before rearming. It makes no periodic idle reads.
   Only the current owner and watch ID can report input. Registration,

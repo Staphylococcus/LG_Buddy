@@ -281,6 +281,14 @@ impl Activity {
         }
     }
 
+    // While draining a disconnected bus, invalidate the old owner's IDs
+    // and pending reply without completing a pull before the shared loss.
+    pub(super) fn invalidate_watches(&mut self) {
+        self.registration = None;
+        self.watches.idle = None;
+        self.watches.input = None;
+    }
+
     pub(super) fn take_ready(&mut self) -> Option<ActivityState> {
         self.watches.input?;
         self.initial.take()

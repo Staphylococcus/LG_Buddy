@@ -494,6 +494,46 @@ fn disconnecting_read_drains_buffered_input_before_the_shared_loss() {
 }
 
 #[test]
+fn queued_mutter_loss_during_disconnect_rejects_stale_input_before_reconnect() {
+    // The failed transport read leaves owner loss, the old owner's firing
+    // and a valid ScreenSaver wake queued in that order.
+    let first = script(
+        &[true],
+        [
+            Step::Quiet,
+            Step::Disconnect,
+            owner(GNOME_IDLE_MONITOR_NAME, MUTTER, ""),
+            input(MUTTER, 1),
+            input(MUTTER, IDLE),
+            provider(SAVER, "WakeUpScreen"),
+        ],
+    );
+    let second = script(&[false], [Step::Quiet, input(MUTTER, 1)]);
+    let History {
+        events,
+        last_release,
+    } = run(true, [first, second]);
+    assert_eq!(
+        wakes(&events),
+        [WakeEvent::WakeRequested, WakeEvent::IndependentInput]
+    );
+    let [_, initial, wake, loss, ready_after, recovery, input] = events.as_slice() else {
+        panic!("unexpected updates: {events:?}");
+    };
+    assert_eq!(initial.inhibition, Some(Inhibited));
+    assert_eq!(wake.wake, Some(WakeEvent::WakeRequested));
+    assert!(matches!(
+        loss.activity,
+        Some(ActivityObservation::Unavailable(_))
+    ));
+    assert!(matches!(loss.inhibition, Some(Unavailable(_))));
+    assert_eq!(ready_after.activity, Some(measured(ActivityState::Unknown)));
+    assert_eq!(recovery.inhibition, Some(Clear));
+    assert_eq!(last_release, None);
+    assert_eq!(input.wake, Some(WakeEvent::IndependentInput));
+}
+
+#[test]
 fn manager_absence_loss_and_recovery_never_reset_the_input_watch() {
     use Step::Quiet;
     for inhibited in [false, true] {
@@ -775,6 +815,16 @@ impl PrivateSession {
             .send(idle.method_return().append1(IDLE))
             .unwrap();
         service.channel().flush();
+    }
+
+    fn expect_removal(&self, id: u32) {
+        let remove = self.next_call("RemoveWatch");
+        assert_eq!(
+            remove.destination().unwrap().to_string(),
+            self.service.unique_name().to_string()
+        );
+        assert_eq!(remove.read1::<u32>().unwrap(), id);
+        self.send(remove.method_return());
     }
 
     fn initial_calls(&self) -> (Message, Message) {
@@ -1406,6 +1456,106 @@ fn disconnect_drains_the_rearm_reply_before_its_watch_firing() {
 }
 
 #[test]
+fn queued_mutter_loss_during_disconnect_invalidates_a_pending_rearm() {
+    with_private_session(Instant::now(), |s| {
+        s.startup();
+        s.fire(7);
+        assert_eq!(s.receive().wake, Some(WakeEvent::IndependentInput));
+        let rearm = s.request_input();
+        let (resume, wait) = mpsc::channel();
+        s.pause.send(wait).unwrap();
+        s.wake_screen();
+        assert_eq!(s.receive().wake, Some(WakeEvent::WakeRequested));
+
+        // Queue the ownership change ahead of both the reply and firing.
+        // The daemon round trip ensures it forwarded all three before EOF.
+        s.service.release_name(GNOME_IDLE_MONITOR_NAME).unwrap();
+        s.send(rearm.method_return().append1(8u32));
+        s.fire(8);
+        s.wake_screen();
+        s.service
+            .request_name("org.example.Barrier", false, false, true)
+            .unwrap();
+        s.daemon.stop_daemon();
+        resume.send(()).unwrap();
+
+        let wake = s.receive();
+        assert_eq!(wake.wake, Some(WakeEvent::WakeRequested), "{wake:?}");
+        let loss = s.receive();
+        assert!(matches!(
+            loss.activity,
+            Some(ActivityObservation::Unavailable(_))
+        ));
+        assert!(matches!(loss.inhibition, Some(Unavailable(_))));
+        assert_eq!(
+            s.updates.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    });
+}
+
+#[test]
+fn late_idle_registration_after_timeout_gets_removed_before_retry() {
+    check_late_registration(false);
+}
+
+#[test]
+fn late_idle_registration_after_timeout_also_cleans_up_an_earlier_owners_reply() {
+    check_late_registration(true);
+}
+
+fn check_late_registration(reacquire: bool) {
+    with_private_bus(Instant::now(), |s| {
+        let first = s.next_call("AddIdleWatch");
+        let initial = s.next_call("IsInhibited");
+        s.send(initial.method_return().append1(true));
+        assert_eq!(s.receive().inhibition, Some(Inhibited));
+
+        let mut replies = Vec::new();
+        if reacquire {
+            s.service.release_name(GNOME_IDLE_MONITOR_NAME).unwrap();
+            assert!(matches!(
+                s.receive().activity,
+                Some(ActivityObservation::Unavailable(_))
+            ));
+            s.service
+                .request_name(GNOME_IDLE_MONITOR_NAME, false, false, true)
+                .unwrap();
+            replies.push((s.next_call("AddIdleWatch"), 62u32));
+        }
+        replies.push((first, 61u32));
+
+        // The current registration expires last. Wait for its timeout,
+        // then answer in reverse order on the original connection.
+        let loss = s.receive();
+        assert!(
+            matches!(loss.activity, Some(ActivityObservation::Unavailable(reason)) if reason.contains("timed out"))
+        );
+        assert_eq!(loss.inhibition, None);
+        for (call, id) in &replies {
+            s.send(call.method_return().append1(*id));
+        }
+        s.wake_screen();
+        assert_eq!(s.receive().wake, Some(WakeEvent::WakeRequested));
+        s.clock_ms.store(2000, Ordering::Release);
+        s.wake_screen();
+        assert_eq!(s.receive().wake, Some(WakeEvent::WakeRequested));
+
+        for (_, id) in replies {
+            s.expect_removal(id);
+        }
+        PrivateSession::register_idle(&s.service);
+        let input = s.next_call("AddUserActiveWatch");
+        s.send(input.method_return().append1(7u32));
+        assert_eq!(s.receive().activity, Some(measured(ActivityState::Unknown)));
+        s.fire(61);
+        s.fire(7);
+        assert_eq!(s.receive().wake, Some(WakeEvent::IndependentInput));
+        assert_eq!(s.release_inhibitor().inhibition, Some(Clear));
+    });
+}
+
+#[test]
 fn late_idle_registration_after_mutter_name_loss_removes_only_the_retired_watch() {
     with_private_bus(Instant::now(), |s| {
         let retired = s.next_call("AddIdleWatch");
@@ -1427,13 +1577,7 @@ fn late_idle_registration_after_mutter_name_loss_removes_only_the_retired_watch(
         // belongs to the current pair, even though the unique owner matches.
         s.send(retired.method_return().append1(61u32));
         s.send(replacement.method_return().append1(IDLE));
-        let remove = s.next_call("RemoveWatch");
-        assert_eq!(
-            remove.destination().unwrap().to_string(),
-            s.service.unique_name().to_string()
-        );
-        assert_eq!(remove.read1::<u32>().unwrap(), 61);
-        s.send(remove.method_return());
+        s.expect_removal(61);
         let input = s.next_call("AddUserActiveWatch");
         s.send(input.method_return().append1(7u32));
         assert_eq!(s.receive().activity, Some(measured(ActivityState::Unknown)));
@@ -1483,13 +1627,7 @@ fn mutter_recovery_keeps_inhibition_live_until_the_replacement_watch_reply() {
         // Both client connections survived the name change. Require removal
         // of both old IDs on the original unique owner before re-registration.
         for id in [IDLE, 7] {
-            let remove = session.next_call("RemoveWatch");
-            assert_eq!(
-                remove.destination().unwrap().to_string(),
-                session.service.unique_name().to_string()
-            );
-            assert_eq!(remove.read1::<u32>().unwrap(), id);
-            session.send(remove.method_return());
+            session.expect_removal(id);
         }
         PrivateSession::register_idle(&session.service);
         let watch = session.next_call("AddUserActiveWatch");

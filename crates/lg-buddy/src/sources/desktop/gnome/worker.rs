@@ -255,11 +255,9 @@ impl<'a> Connection<'a> {
         at: Instant,
         publish: &mut impl FnMut(AdapterUpdate),
     ) {
-        // Losing a well-known name need not close the old owner's connection.
-        // Retire its live IDs on that unique owner before setting up a new pair.
+        // Neither a local timeout nor a name change cancels a registration
+        // on the original connection. Keep its serial solely for cleanup.
         if let Some(activity) = &self.activity.service {
-            // The old owner can still answer an outstanding AddWatch. Keep
-            // that call only for cleanup, independently of the replacement.
             if let Some(call) = activity.registration {
                 self.retired_registrations
                     .push((call, activity.watches.owner.clone()));
@@ -446,7 +444,8 @@ impl<'a> Connection<'a> {
                 Some(BusEvent::Signal(signal)) => self.dispatch(bus, &signal, at, publish),
                 Some(BusEvent::Reply(call, result)) if Some(call) == watch => {
                     let activity = self.activity.service.as_mut().expect("pending watch");
-                    activity.registration = None;
+                    activity.registration = matches!(result, Err(SessionBusError::ReplyTimeout(_)))
+                        .then(|| call.for_cleanup());
                     if let Err(err) = activity.watches.accept(result) {
                         if bus.is_connected() {
                             self.activity_failed(bus, err, at, publish);
@@ -492,6 +491,10 @@ impl<'a> Connection<'a> {
                         .iter()
                         .position(|(old, _)| *old == call)
                     {
+                        if matches!(result, Err(SessionBusError::ReplyTimeout(_))) {
+                            self.retired_registrations[index].0 = call.for_cleanup();
+                            continue;
+                        }
                         let (_, owner) = self.retired_registrations.swap_remove(index);
                         if let Ok(id) = Watches::registration_id(result) {
                             let _ = bus.start_call(Watches::removal(&owner, id));
@@ -606,7 +609,8 @@ impl<'a> Connection<'a> {
                     activity.finish_query(PullOutcome::Unchanged);
                 }
                 Err(err) if bus.is_connected() => self.activity_failed(bus, err, at, publish),
-                _ => {}
+                Err(_) => activity.invalidate_watches(),
+                Ok(None) => {}
             }
         }
         if !bus.is_connected() {
@@ -627,11 +631,15 @@ impl<'a> Connection<'a> {
         if signal.sender.as_deref() != Some(DBUS_SERVICE_NAME) {
             return;
         }
-        let Some(change) =
-            parse_name_owner_changed_signal(signal).filter(|c| c.new_owner.is_some())
-        else {
+        let Some(change) = parse_name_owner_changed_signal(signal) else {
             return;
         };
+        if change.new_owner.is_none() {
+            // Only loss of the unique name ends the peer's connection.
+            self.retired_registrations
+                .retain(|(_, owner)| *owner != change.name);
+            return;
+        }
         match change.name.as_str() {
             GNOME_IDLE_MONITOR_NAME | GNOME_SCREEN_SAVER_NAME | GNOME_SHELL_NAME
                 if self.activity.due.is_some() =>
