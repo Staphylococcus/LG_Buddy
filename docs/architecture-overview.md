@@ -397,8 +397,11 @@ The current split is:
 - `sources/desktop/gnome.rs`
   - owns Mutter user-active watches and validates ScreenSaver signals
 - `sources/desktop/gnome/worker.rs`
-  - shares one bus connection and signal loop across activity and inhibition
-    and publishes reconciled updates to the runner
+  - collects activity and inhibition observations on one bus connection and
+    publishes updates to the runner
+- `sources/desktop/gnome/state.rs`
+  - maintains observations and derives GNOME contributions independently
+    of D-Bus requests, retries and screen policy
 - `inhibition.rs`
   - independent push/pull inhibition, preference override, release timing,
     cancellable checks and diagnostics behind the Boolean blanking gate

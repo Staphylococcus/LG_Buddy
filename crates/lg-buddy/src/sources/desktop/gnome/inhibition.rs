@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 pub(super) const SERVICE: &str = "org.gnome.SessionManager";
 const PATH: &str = "/org/gnome/SessionManager";
 const IDLE_FLAG: u32 = 8;
-pub(super) const DRAIN_INTERVAL: Duration = Duration::from_millis(1);
 pub(super) const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct GnomeInhibition {
@@ -102,17 +101,7 @@ enum Refresh {
 #[derive(Clone, Copy)]
 pub(super) struct Snapshot {
     pub(super) observed_at: Instant,
-    inhibited: bool,
-}
-
-impl Snapshot {
-    pub(super) fn status(self) -> InhibitionStatus {
-        if self.inhibited {
-            InhibitionStatus::Inhibited
-        } else {
-            InhibitionStatus::Clear
-        }
-    }
+    pub(super) inhibited: bool,
 }
 
 impl SessionManager {

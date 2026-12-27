@@ -18,6 +18,7 @@ const SESSION: &str = ":1.12";
 
 enum Step {
     Signal(BusSignal),
+    NextInput(u32),
     Quiet,
     Disconnect,
 }
@@ -152,9 +153,23 @@ impl SessionBusClient for Bus<'_> {
         Ok(BusReply::new(vec![value]))
     }
 
-    fn process(&mut self, _: Duration) -> Result<Option<BusSignal>, SessionBusError> {
-        self.clock.set(self.clock.get() + Duration::from_millis(10));
-        match self.script.events.pop_front() {
+    fn process(&mut self, timeout: Duration) -> Result<Option<BusSignal>, SessionBusError> {
+        // A nonblocking drain only sees events already in the queue.
+        let step = match self.script.events.front() {
+            Some(Step::NextInput(_)) if timeout.is_zero() => return Ok(None),
+            Some(Step::NextInput(id)) => {
+                self.clock
+                    .set(self.clock.get() + Duration::from_micros(500));
+                let signal = input(MUTTER, *id);
+                self.script.events.pop_front();
+                Some(signal)
+            }
+            _ => {
+                self.clock.set(self.clock.get() + Duration::from_millis(10));
+                self.script.events.pop_front()
+            }
+        };
+        match step {
             Some(Step::Signal(signal)) => {
                 if signal.sender.as_deref() == Some(DBUS_SERVICE_NAME) {
                     if let Some(change) = parse_name_owner_changed_signal(&signal) {
@@ -167,6 +182,7 @@ impl SessionBusClient for Bus<'_> {
                 }
                 Ok(Some(signal))
             }
+            Some(Step::NextInput(_)) => unreachable!(),
             Some(Step::Quiet) => Ok(None),
             Some(Step::Disconnect) => {
                 self.script.disconnected = true;
@@ -302,7 +318,9 @@ fn refresh_rechecks_a_dirty_snapshot_and_routes_queued_input_and_provider_signal
         )],
     );
     assert_eq!(events[0].activity, Some(ready()));
-    assert_eq!(events[0].inhibition, Some(Inhibited));
+    assert_eq!(events[0].inhibition, None);
+    assert_eq!(events[1].activity, None);
+    assert_eq!(events[1].inhibition, Some(Inhibited));
     assert_eq!(statuses(&events), [Inhibited, Inhibited, Clear]);
     assert_eq!(
         wakes(&events),
@@ -314,7 +332,7 @@ fn refresh_rechecks_a_dirty_snapshot_and_routes_queued_input_and_provider_signal
         ]
     );
     assert_eq!(
-        events[1].observed_at - events[0].observed_at,
+        events[2].observed_at - events[0].observed_at,
         Duration::from_millis(30)
     );
     assert_eq!(events.last().unwrap().inhibition, Some(Clear));
@@ -352,18 +370,22 @@ fn disconnect_during_refresh_reports_both_losses_then_reconnects_with_new_owners
         last_release,
     } = run(true, [first, second]);
     assert_eq!(last_release, None);
-    assert_eq!(events.len(), 5);
-    assert_eq!(events[0].inhibition, Some(Inhibited));
-    assert_eq!(events[1].wake, Some(WakeEvent::IndependentInput));
+    let [ready_before, initial, input, loss, ready_after, recovery, next_input] = events.as_slice()
+    else {
+        panic!("unexpected updates: {events:?}");
+    };
+    assert_eq!(ready_before.activity, Some(ready()));
+    assert_eq!(initial.inhibition, Some(Inhibited));
+    assert_eq!(input.wake, Some(WakeEvent::IndependentInput));
     assert!(matches!(
-        events[2].activity,
+        loss.activity,
         Some(ActivityObservation::Unavailable(_))
     ));
-    assert!(matches!(events[2].inhibition, Some(Unavailable(_))));
-    assert_eq!(events[3].activity, Some(ready()));
-    assert_eq!(events[3].inhibition, Some(Clear));
-    assert_eq!(events[4].wake, Some(WakeEvent::IndependentInput));
-    assert!(events[1].observed_at < events[4].observed_at);
+    assert!(matches!(loss.inhibition, Some(Unavailable(_))));
+    assert_eq!(ready_after.activity, Some(ready()));
+    assert_eq!(recovery.inhibition, Some(Clear));
+    assert_eq!(next_input.wake, Some(WakeEvent::IndependentInput));
+    assert!(input.observed_at < next_input.observed_at);
 }
 
 #[test]
@@ -384,16 +406,19 @@ fn disconnecting_read_drains_buffered_input_before_the_shared_loss() {
         events,
         last_release,
     } = run(true, [first, second]);
-    assert_eq!(events.len(), 4);
-    assert_eq!(events[0].inhibition, Some(Inhibited));
-    assert_eq!(events[1].wake, Some(WakeEvent::IndependentInput));
+    let [ready_before, initial, input, loss, ready_after, recovery] = events.as_slice() else {
+        panic!("unexpected updates: {events:?}");
+    };
+    assert_eq!(ready_before.activity, Some(ready()));
+    assert_eq!(initial.inhibition, Some(Inhibited));
+    assert_eq!(input.wake, Some(WakeEvent::IndependentInput));
     assert!(matches!(
-        events[2].activity,
+        loss.activity,
         Some(ActivityObservation::Unavailable(_))
     ));
-    assert!(matches!(events[2].inhibition, Some(Unavailable(_))));
-    assert_eq!(events[3].activity, Some(ready()));
-    assert_eq!(events[3].inhibition, Some(Clear));
+    assert!(matches!(loss.inhibition, Some(Unavailable(_))));
+    assert_eq!(ready_after.activity, Some(ready()));
+    assert_eq!(recovery.inhibition, Some(Clear));
     assert_eq!(last_release, None);
 }
 
@@ -571,6 +596,32 @@ struct PrivateSession {
 }
 
 impl PrivateSession {
+    fn startup(&mut self) -> [AdapterUpdate; 2] {
+        let activity = self.receive();
+        assert_eq!(activity.activity, Some(ready()));
+        assert_eq!(activity.inhibition, None);
+        let inhibition = self.receive();
+        assert_eq!(inhibition.activity, None);
+        assert_eq!(inhibition.inhibition, Some(Inhibited));
+        [activity, inhibition]
+    }
+
+    fn restart(&mut self) -> AdapterUpdate {
+        let (daemon, service) = private_bus();
+        self.reconnect.send(daemon.address().to_owned()).unwrap();
+        self.clock_ms.store(7400, Ordering::Release);
+        self.daemon.stop_daemon();
+        let loss = self.receive();
+        assert!(matches!(
+            loss.activity,
+            Some(ActivityObservation::Unavailable(_))
+        ));
+        assert!(matches!(loss.inhibition, Some(Unavailable(_))));
+        self.daemon = daemon;
+        self.service = service;
+        loss
+    }
+
     fn next_call(&self, member: &str) -> Message {
         loop {
             let msg = self
@@ -731,9 +782,7 @@ fn initial_inhibition_before_watch_registration_keeps_its_observation_time() {
 
 fn check_method_disconnect(interrupted: &str) {
     with_private_session(Instant::now(), |session| {
-        let initial = session.receive();
-        assert_eq!(initial.activity, Some(ready()));
-        assert_eq!(initial.inhibition, Some(Inhibited));
+        session.startup();
         if interrupted == "IsInhibited" {
             let _pending = session.refresh();
             session.fire(7);
@@ -764,7 +813,7 @@ fn check_method_disconnect(interrupted: &str) {
 
 pub(crate) fn input_during_refresh(start: Instant, mut apply: impl FnMut(AdapterUpdate)) {
     with_private_session(start, |session| {
-        apply(session.receive());
+        session.startup().into_iter().for_each(&mut apply);
         session.clock_ms.store(700, Ordering::Release);
         let pending = session.refresh();
         session.clock_ms.store(800, Ordering::Release);
@@ -795,7 +844,7 @@ pub(crate) fn input_during_refresh(start: Instant, mut apply: impl FnMut(Adapter
 #[test]
 fn inhibitor_change_before_reply_survives_mutter_rearm() {
     with_private_session(Instant::now(), |session| {
-        assert_eq!(session.receive().inhibition, Some(Inhibited));
+        session.startup();
         let pending = session.refresh();
         session.inhibitor_change("InhibitorAdded");
         session.fire(7);
@@ -817,7 +866,7 @@ fn inhibitor_change_before_reply_survives_mutter_rearm() {
 #[test]
 fn owner_loss_while_waiting_discards_the_old_reply_during_recovery() {
     with_private_session(Instant::now(), |session| {
-        assert_eq!(session.receive().inhibition, Some(Inhibited));
+        session.startup();
         let old = session.refresh();
         session.service.release_name(MANAGER).unwrap();
         let loss = session.receive();
@@ -840,7 +889,7 @@ fn owner_loss_while_waiting_discards_the_old_reply_during_recovery() {
 fn is_inhibited_reply_preserves_release_while_mutter_rearm_is_pending() {
     let start = Instant::now();
     with_private_session(start, |session| {
-        assert_eq!(session.receive().inhibition, Some(Inhibited));
+        session.startup();
         let query = session.refresh();
         session.clock_ms.store(600, Ordering::Release);
         session.fire(7);
@@ -883,7 +932,7 @@ fn is_inhibited_reply_preserves_release_while_mutter_rearm_is_pending() {
 #[test]
 fn a_pending_rearm_does_not_block_a_new_refresh_or_drop_inhibition_on_failure() {
     with_private_session(Instant::now(), |session| {
-        assert_eq!(session.receive().inhibition, Some(Inhibited));
+        session.startup();
         session.fire(7);
         let rearm = session.next_call("AddUserActiveWatch");
         assert_eq!(session.receive().wake, Some(WakeEvent::IndependentInput));
@@ -911,7 +960,7 @@ fn a_pending_rearm_does_not_block_a_new_refresh_or_drop_inhibition_on_failure() 
 fn disconnect_drains_the_rearm_reply_before_its_watch_firing() {
     let start = Instant::now();
     with_private_session(start, |session| {
-        assert_eq!(session.receive().inhibition, Some(Inhibited));
+        session.startup();
         session.clock_ms.store(500, Ordering::Release);
         session.fire(7);
         assert_eq!(session.receive().wake, Some(WakeEvent::IndependentInput));
@@ -953,7 +1002,7 @@ fn disconnect_drains_the_rearm_reply_before_its_watch_firing() {
 fn mutter_recovery_keeps_inhibition_live_until_the_replacement_watch_reply() {
     let start = Instant::now();
     with_private_session(start, |session| {
-        assert_eq!(session.receive().inhibition, Some(Inhibited));
+        session.startup();
         let query = session.refresh();
         session.send(query.method_return().append1(false));
         assert_eq!(session.receive().inhibition, Some(Clear));
@@ -1009,21 +1058,8 @@ fn mutter_recovery_keeps_inhibition_live_until_the_replacement_watch_reply() {
 // Mutter pending until the runner has checked the automatic blank deadline.
 pub(crate) fn reconnect_with_pending_watch(start: Instant, mut apply: impl FnMut(AdapterUpdate)) {
     with_private_session(start, |session| {
-        apply(session.receive());
-        let (daemon, service) = private_bus();
-        session.reconnect.send(daemon.address().to_owned()).unwrap();
-        session.clock_ms.store(7400, Ordering::Release);
-        session.daemon.stop_daemon();
-        let loss = session.receive();
-        assert!(matches!(
-            loss.activity,
-            Some(ActivityObservation::Unavailable(_))
-        ));
-        assert!(matches!(loss.inhibition, Some(Unavailable(_))));
-        apply(loss);
-        session.daemon = daemon;
-        session.service = service;
-
+        session.startup().into_iter().for_each(&mut apply);
+        apply(session.restart());
         let watch = session.next_call("AddUserActiveWatch");
         let initial = session.next_call("IsInhibited");
         // An observed inhibitor change invalidates the first snapshot.
@@ -1051,7 +1087,7 @@ pub(crate) fn reconnect_with_pending_watch(start: Instant, mut apply: impl FnMut
 fn malformed_signals_during_refresh_preserve_input_and_inhibition() {
     let start = Instant::now();
     with_private_session(start, |session| {
-        assert_eq!(session.receive().inhibition, Some(Inhibited));
+        session.startup();
         let pending = session.refresh();
         let stranger = Connection::new_address(session.daemon.address()).unwrap();
         let malformed = Message::new_signal(
@@ -1099,5 +1135,86 @@ fn malformed_signals_during_refresh_preserve_input_and_inhibition() {
         );
         assert!(!session.gate.can_blank(at + Duration::from_secs(9)));
         assert!(session.gate.can_blank(at + Duration::from_secs(10)));
+    });
+}
+
+#[test]
+fn ready_watch_precedes_pending_inhibition_and_provider_wakes() {
+    let start = Instant::now();
+    with_private_bus(start, |session| {
+        let watch = session.next_call("AddUserActiveWatch");
+        let initial = session.next_call("IsInhibited");
+        session.send(watch.method_return().append1(7u32));
+        session.wake_screen();
+        let activity = session.receive();
+        assert_eq!(activity.activity, Some(ready()), "{activity:?}");
+        assert_eq!(activity.inhibition, None);
+        assert_eq!(activity.observed_at, start);
+        assert_eq!(session.receive().wake, Some(WakeEvent::WakeRequested));
+
+        session.clock_ms.store(500, Ordering::Release);
+        session.send(initial.method_return().append1(true));
+        let snapshot = session.receive();
+        assert_eq!(snapshot.activity, None);
+        assert_eq!(snapshot.wake, None);
+        assert_eq!(snapshot.inhibition, Some(Inhibited));
+        assert_eq!(snapshot.observed_at, start + Duration::from_millis(500));
+    });
+}
+
+#[test]
+fn fresh_input_does_not_postpone_a_validated_inhibition_snapshot() {
+    let History { events, .. } = run(
+        true,
+        [script(
+            &[true],
+            [
+                provider(SAVER, "WakeUpScreen"),
+                Step::NextInput(1),
+                Step::NextInput(2),
+                Step::Quiet,
+            ],
+        )],
+    );
+    let changes: Vec<_> = events
+        .iter()
+        .skip(1)
+        .map(|u| (u.inhibition.clone(), u.wake))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            (None, Some(WakeEvent::WakeRequested)),
+            (Some(Inhibited), None),
+            (None, Some(WakeEvent::IndependentInput)),
+            (None, Some(WakeEvent::IndependentInput)),
+        ]
+    );
+}
+
+pub(crate) fn reconnect_with_pending_inhibition(
+    start: Instant,
+    mut apply: impl FnMut(AdapterUpdate),
+) {
+    with_private_session(start, |session| {
+        session.startup().into_iter().for_each(&mut apply);
+        apply(session.restart());
+        let watch = session.next_call("AddUserActiveWatch");
+        let query = session.next_call("IsInhibited");
+        session.clock_ms.store(9600, Ordering::Release);
+        session.send(watch.method_return().append1(8u32));
+        let update = session.receive();
+        assert_eq!(update.activity, Some(ready()), "{update:?}");
+        assert_eq!(update.inhibition, None, "{update:?}");
+        assert_eq!(update.observed_at, start + Duration::from_millis(9600));
+        apply(update);
+
+        session.clock_ms.store(10200, Ordering::Release);
+        session.send(query.method_return().append1(true));
+        let status = session.receive();
+        assert_eq!(status.inhibition, Some(Inhibited));
+        assert_eq!(status.activity, None);
+        assert_eq!(status.wake, None);
+        apply(status);
     });
 }

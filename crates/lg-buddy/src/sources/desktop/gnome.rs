@@ -2,6 +2,7 @@ pub mod inhibition;
 pub(crate) mod probe;
 pub(crate) mod readiness;
 
+mod state;
 mod worker;
 pub(crate) use worker::GnomeSource;
 

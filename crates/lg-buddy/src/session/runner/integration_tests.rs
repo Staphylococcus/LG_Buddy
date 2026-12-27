@@ -1008,16 +1008,17 @@ fn reconnect_reconciles_inhibition_at_the_idle_deadline_while_mutter_is_pending(
     use crate::sources::desktop::gnome::worker_tests::reconnect_with_pending_watch;
     let mut f = Fixture::with_sources(ScreenBackend::Auto, &[SourceId::Gnome, SourceId::Wayland]);
     let mut checked = false;
+    let mut disconnected = false;
     reconnect_with_pending_watch(f.start, |update| {
         let at = update.observed_at;
         let lost = matches!(update.inhibition, Some(InhibitionStatus::Unavailable(_)));
-        let reconciled =
-            update.inhibition == Some(InhibitionStatus::Inhibited) && update.activity.is_none();
+        let reconciled = disconnected && update.inhibition == Some(InhibitionStatus::Inhibited);
         f.updates.send(update).unwrap();
         f.runner
             .process_ready(&mut io::sink(), &mut f.dispatcher, || at)
             .unwrap();
         if lost {
+            disconnected = true;
             assert!(!f.runner.inhibition.as_ref().unwrap().blocks_blanking());
         }
         if reconciled {
@@ -1034,4 +1035,36 @@ fn reconnect_reconciles_inhibition_at_the_idle_deadline_while_mutter_is_pending(
     });
     assert!(checked);
     assert!(f.dispatcher.executor.off.is_empty());
+}
+
+#[test]
+fn gnome_only_resumes_blanking_before_session_manager_answers_on_reconnect() {
+    use crate::sources::desktop::gnome::worker_tests::reconnect_with_pending_inhibition;
+    let mut f = Fixture::with_sources(ScreenBackend::Gnome, &[SourceId::Gnome]);
+    let mut config = honoring_config();
+    config.screen_honor_idle_inhibitors = crate::config::ScreenHonorIdleInhibitorsPolicy::Disabled;
+    f.runner
+        .inhibition
+        .as_mut()
+        .unwrap()
+        .configure(&config, TIMEOUT);
+    let mut lost = false;
+    reconnect_with_pending_inhibition(f.start, |update| {
+        let at = update.observed_at;
+        let recovered =
+            lost && matches!(update.activity, Some(ActivityObservation::Available { .. }));
+        lost |= matches!(update.activity, Some(ActivityObservation::Unavailable(_)));
+        f.updates.send(update).unwrap();
+        f.runner
+            .process_ready(&mut io::sink(), &mut f.dispatcher, || at)
+            .unwrap();
+        if recovered {
+            assert!(f.runner.activity.evaluate(at).native_available);
+            assert!(f.dispatcher.executor.off.is_empty());
+            f.flush(10);
+            assert_eq!(f.dispatcher.executor.off.len(), 1);
+        }
+    });
+    assert_eq!(f.dispatcher.executor.off.len(), 1);
+    assert!(!f.runner.inhibition.as_ref().unwrap().maintained().allowed);
 }

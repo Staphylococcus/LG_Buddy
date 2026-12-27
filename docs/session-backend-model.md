@@ -490,10 +490,13 @@ Current mapping:
 Notes:
 
 - GNOME activity requires GNOME Shell, `org.gnome.ScreenSaver`, and `org.gnome.Mutter.IdleMonitor`.
-- One GNOME worker owns the session bus connection. At startup and reconnect,
-  it publishes the first reconciled inhibition reading as soon as it has it.
-  If Mutter has already answered, the same update includes activity status.
-  Otherwise the worker reports activity separately when Mutter answers.
+- One GNOME worker collects observations on a single session bus connection.
+  At startup and reconnect, each capability reports its own readiness or
+  failure as soon as the worker observes it. Neither waits for the other.
+- The worker records watch status and validated SessionManager readings with
+  their original timestamps. A pure function derives both contributions from
+  that state. Each update carries only the fields for that observation.
+  Input and provider wakes belong to one event. Later readings never replay them.
 - The worker ignores signals with unsupported bodies and continues processing
   pending calls. On disconnect, it processes queued watch replies and signals
   in order without starting new requests, then reports both capabilities
@@ -507,7 +510,9 @@ Notes:
   It tracks each request by its D-Bus serial and deadline and timestamps
   readings as they arrive. During Mutter recovery, the worker continues to
   reconcile inhibition while it waits for the replacement watch.
-- An inhibitor change during a read triggers a fresh query before publication.
+- After owner validation, the worker drains the messages already in the
+  D-Bus queue without waiting for more traffic. An inhibitor change during
+  the read or in that queue triggers a fresh query before publication.
   Owner replacement drops the old contribution before the worker reads the
   new owner, so recovery cannot imply a release.
 - The worker rearms Mutter's one-shot user-active watch after each valid

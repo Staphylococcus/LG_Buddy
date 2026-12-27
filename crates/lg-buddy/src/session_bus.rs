@@ -621,8 +621,8 @@ impl SessionBusClient for DbusSessionBusClient {
         loop {
             // The deadline bounds waiting for more data. Dispatch messages
             // already in libdbus before declaring a request unanswered.
-            let mut message = if let Some(remaining) = until.checked_duration_since(Instant::now())
-            {
+            let remaining = until.saturating_duration_since(Instant::now());
+            let mut message = if !remaining.is_zero() {
                 // libdbus takes a whole number of milliseconds.
                 let Some(message) = self.next_message(remaining.max(Duration::from_millis(1)))?
                 else {
