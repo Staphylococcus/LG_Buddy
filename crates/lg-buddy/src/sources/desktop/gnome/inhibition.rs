@@ -39,6 +39,7 @@ impl PushInhibitionAdapter for GnomeInhibition {
             new_session_bus_client,
             wait_for_retry,
             Instant::now,
+            None,
             |update| self.apply(update),
         );
         self.state
@@ -289,6 +290,7 @@ mod tests {
                 || Ok(bus.take().unwrap()),
                 |_| panic!("unexpected disconnect"),
                 || time.get(),
+                None,
                 |update| adapter.apply(update),
             );
         }

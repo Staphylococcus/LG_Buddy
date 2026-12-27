@@ -893,12 +893,7 @@ fn first_observation_is_delivered_without_registration_or_readiness() {
     );
 }
 
-fn cancel_while_publishing(
-    f: &mut Fixture,
-    now: u64,
-    interrupted: PullRequest,
-    late: AdapterUpdate,
-) {
+fn fill_queue_with_cancellation_first(f: &Fixture) {
     // The trailing wake leaves all 64 ordinary slots occupied when the runner
     // dequeues EligibilityChanged. It must cancel the query before freeing space.
     f.runner
@@ -911,6 +906,15 @@ fn cancel_while_publishing(
             .send(RunnerMessage::Diagnostic(format!("busy {i}")))
             .unwrap();
     }
+}
+
+fn cancel_while_publishing(
+    f: &mut Fixture,
+    now: u64,
+    interrupted: PullRequest,
+    late: AdapterUpdate,
+) {
+    fill_queue_with_cancellation_first(f);
     let mut provider = AdapterUpdate::new(SourceId::Gnome, f.at(now));
     provider.wake = Some(WakeEvent::WakeRequested);
     f.updates.send(provider).unwrap();
@@ -943,6 +947,103 @@ fn cancel_during_queue_wait_discards_late_activity() {
         f.runner.activity.evaluate(f.at(5)).latest_activity,
         Some(f.start)
     );
+}
+
+#[test]
+fn gnome_measurement_cancelled_under_saturation_cannot_resurface_on_release() {
+    use crate::session::activity::Activity;
+    use crate::sources::desktop::gnome::worker_tests::with_runner_queue;
+    let mut f = Fixture::with_sources(ScreenBackend::Gnome, &[SourceId::Gnome]);
+    let mut config = honoring_config();
+    config.screen_honor_idle_inhibitors = crate::config::ScreenHonorIdleInhibitorsPolicy::Disabled;
+    f.runner
+        .inhibition
+        .as_mut()
+        .unwrap()
+        .configure(&config, TIMEOUT);
+
+    with_runner_queue(f.start, f.updates.clone(), |session, handles| {
+        f.runner.activity = Activity::new([(SourceId::Gnome, handles)]);
+        f.flush(5);
+        assert!(f.runner.engine.activity_requests().query_pending);
+        fill_queue_with_cancellation_first(&f);
+        let observed = f.runner.sender.observe_space_wait();
+        session.reply_to_saturated_query();
+        let waiting = observed.recv_timeout(Duration::from_secs(5));
+        f.flush(5);
+        assert_eq!(f.runner.activity.evaluate(f.at(5)).latest_activity, None);
+        waiting.expect("GNOME pull must wait for an ordinary slot");
+        // A subsequent real IsInhibited result republishes the adapter's own
+        // reading, independently checking that the worker discarded the sample.
+        let release = session.release_inhibitor();
+        assert_eq!(
+            release.activity,
+            Some(ActivityObservation::Available {
+                state: ActivityState::Unknown,
+                mode: ObservationMode::Push
+            })
+        );
+        f.flush(5);
+        assert_eq!(f.runner.activity.evaluate(f.at(5)).latest_activity, None);
+        assert!(!f.runner.activity.evaluate(f.at(5)).needs_pull);
+        assert_eq!(
+            f.runner
+                .inhibition
+                .as_ref()
+                .unwrap()
+                .maintained()
+                .contributions[0]
+                .diagnostics
+                .last_release_at,
+            Some(f.at(5))
+        );
+    });
+}
+
+#[test]
+fn gnome_reconciles_inhibition_while_a_measurement_waits_for_space() {
+    use crate::session::activity::Activity;
+    use crate::sources::desktop::gnome::worker_tests::with_runner_queue;
+    let mut f = Fixture::with_sources(ScreenBackend::Gnome, &[SourceId::Gnome]);
+    with_runner_queue(f.start, f.updates.clone(), |session, handles| {
+        let pull = handles.pull.clone().unwrap();
+        f.runner.activity = Activity::new([(SourceId::Gnome, handles)]);
+        f.flush(0);
+        let (request, done) = PullRequest::new(Arc::default());
+        pull.query(request);
+        for i in 0..native::QUEUE_SIZE {
+            f.runner
+                .sender
+                .send(RunnerMessage::Diagnostic(format!("busy {i}")))
+                .unwrap();
+        }
+        let observed = f.runner.sender.observe_space_wait();
+        session.reply_to_saturated_query();
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Keep all slots full while SessionManager answers. The shared
+        // worker must process its answer without completing the idle query.
+        session.refresh_while_saturated();
+        assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
+        f.flush(6);
+        assert_eq!(
+            done.recv_timeout(Duration::from_secs(5)).unwrap(),
+            PullOutcome::Updated
+        );
+        f.flush(6);
+        // GetIdletime reported one second idle at t=5, before the refresh.
+        assert_eq!(
+            f.runner.activity.evaluate(f.at(6)).latest_activity,
+            Some(f.at(4))
+        );
+        let release = session.release_inhibitor();
+        assert_eq!(
+            release.activity,
+            Some(ActivityObservation::Available {
+                state: ActivityState::LastActiveAt(f.at(4)),
+                mode: ObservationMode::Push
+            })
+        );
+    });
 }
 
 #[test]

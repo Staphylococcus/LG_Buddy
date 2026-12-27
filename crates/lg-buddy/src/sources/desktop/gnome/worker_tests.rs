@@ -1,6 +1,6 @@
 use super::*;
-use crate::session::activity::{PullActivity, PushActivity};
-use crate::sources::desktop::{PullOutcome, PullRequest};
+use crate::session::activity::{ActivityCapabilities, PullActivity, PushActivity};
+use crate::sources::desktop::{PullOutcome, PullRequest, UpdateSender};
 use std::sync::Arc;
 const IDLE: u32 = 70;
 const INTERVAL: Duration = Duration::from_secs(10);
@@ -274,6 +274,7 @@ fn run(activity: bool, scripts: impl IntoIterator<Item = Script>) -> History {
             retries = retries.checked_sub(1).expect("unexpected retry");
         },
         || clock.get(),
+        None,
         |update| {
             assert_eq!(update.source, SourceId::Gnome);
             if let Some(status) = &update.activity {
@@ -693,6 +694,7 @@ pub(crate) fn through_lock_grace(
         },
         |_| panic!("unexpected retry"),
         || clock.get(),
+        None,
         publish,
     );
 }
@@ -707,7 +709,7 @@ fn shared_disconnect_during_rearm_keeps_the_firing_and_reports_one_loss() {
     check_method_disconnect("AddUserActiveWatch");
 }
 
-struct PrivateSession {
+pub(crate) struct PrivateSession {
     start: Instant,
     push: Arc<dyn PushActivity>,
     pull: Option<Arc<dyn PullActivity>>,
@@ -866,11 +868,63 @@ fn private_bus() -> (PrivateDbusDaemon, Connection) {
 }
 
 fn with_private_bus(start: Instant, test: impl FnOnce(&mut PrivateSession)) {
-    with_prepared_bus(start, |_| {}, test);
+    with_prepared_bus(start, None, |_| {}, test);
+}
+
+pub(crate) fn with_runner_queue(
+    start: Instant,
+    updates: UpdateSender,
+    test: impl FnOnce(&mut PrivateSession, ActivityCapabilities),
+) {
+    with_prepared_bus(
+        start,
+        Some(updates),
+        |_| {},
+        |s| {
+            let (watch, initial) = s.initial_calls();
+            s.send(watch.method_return().append1(7u32));
+            s.send(initial.method_return().append1(true));
+            s.startup();
+            s.clock_ms.store(5000, Ordering::Release);
+            let handles = ActivityCapabilities {
+                push: Some(s.push.clone()),
+                pull: s.pull.clone(),
+            };
+            test(s, handles);
+        },
+    );
+}
+
+impl PrivateSession {
+    pub(crate) fn reply_to_saturated_query(&mut self) {
+        let get = self.next_call("GetIdletime");
+        // Put a real provider wake in the reserved tail before the measurement.
+        self.wake_screen();
+        assert_eq!(self.receive().wake, Some(WakeEvent::WakeRequested));
+        self.send(get.method_return().append1(1000u64));
+    }
+
+    pub(crate) fn refresh_while_saturated(&mut self) {
+        self.clock_ms.store(6000, Ordering::Release);
+        let change = self.refresh();
+        self.send(change.method_return().append1(true));
+        let refresh = self.receive();
+        assert_eq!(refresh.inhibition, Some(Inhibited));
+        assert_eq!(refresh.observed_at, self.start + Duration::from_secs(6));
+    }
+
+    pub(crate) fn release_inhibitor(&mut self) -> AdapterUpdate {
+        let change = self.refresh();
+        self.send(change.method_return().append1(false));
+        let release = self.receive();
+        assert_eq!(release.inhibition, Some(Clear));
+        release
+    }
 }
 
 fn with_prepared_bus(
     start: Instant,
+    runner: Option<UpdateSender>,
     prepare: impl FnOnce(&PrivateSession),
     test: impl FnOnce(&mut PrivateSession),
 ) {
@@ -913,8 +967,12 @@ fn with_prepared_bus(
                     Err(_) => stop.store(true, Ordering::Release),
                 },
                 || start + Duration::from_millis(clock_ms.load(Ordering::Acquire)),
+                Some(runner.as_deref().unwrap_or(&tx)),
                 |update| {
                     let resume = pauses.try_recv().ok();
+                    if let Some(runner) = &runner {
+                        let _ = runner.send(update.clone());
+                    }
                     let _ = tx.send(update);
                     if let Some(resume) = resume {
                         resume.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -931,6 +989,7 @@ fn initial_screen_saver_lookup_validates_wakes_before_and_between_queued_transfe
     let (resume, wait) = mpsc::channel();
     with_prepared_bus(
         Instant::now(),
+        None,
         |session| {
             // Hold the worker after subscription but before its first owner lookup.
             session
@@ -1308,6 +1367,17 @@ fn mutter_recovery_keeps_inhibition_live_until_the_replacement_watch_reply() {
             .service
             .request_name(GNOME_IDLE_MONITOR_NAME, false, false, true)
             .unwrap();
+        // Both client connections survived the name change. Require removal
+        // of both old IDs on the original unique owner before re-registration.
+        for id in [IDLE, 7] {
+            let remove = session.next_call("RemoveWatch");
+            assert_eq!(
+                remove.destination().unwrap().to_string(),
+                session.service.unique_name().to_string()
+            );
+            assert_eq!(remove.read1::<u32>().unwrap(), id);
+            session.send(remove.method_return());
+        }
         PrivateSession::register_idle(&session.service);
         let watch = session.next_call("AddUserActiveWatch");
 

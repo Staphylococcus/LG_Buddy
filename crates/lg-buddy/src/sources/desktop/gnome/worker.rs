@@ -16,10 +16,11 @@ use crate::session_bus::{
     PendingCall, SessionBusClient, SessionBusError, DBUS_SERVICE_NAME,
 };
 use crate::sources::desktop::{
-    wait_for_retry, AdapterUpdate, PullOutcome, SourceAdapter, SourceId, UpdateSender,
+    wait_for_retry, AdapterUpdate, PullOutcome, SourceAdapter, SourceId, UpdateSender, UpdateSink,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
+    mpsc::TrySendError,
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -59,6 +60,7 @@ impl SourceAdapter for GnomeSource {
             new_session_bus_client,
             wait_for_retry,
             Instant::now,
+            Some(updates.as_ref()),
             |update| {
                 let _ = updates.send(update);
             },
@@ -80,6 +82,7 @@ impl GnomeSource {
         mut connect: impl FnMut() -> Result<B, SessionBusError>,
         mut retry: impl FnMut(&AtomicBool),
         now: impl Fn() -> Instant,
+        pull_sink: Option<&dyn UpdateSink>,
         mut publish: impl FnMut(AdapterUpdate),
     ) {
         let mut state = GnomeState::default();
@@ -106,8 +109,8 @@ impl GnomeSource {
         };
         while !stop.load(Ordering::Acquire) {
             let mut connection = Connection::new(self, now(), &mut state);
-            let result =
-                connect().and_then(|mut bus| connection.watch(&mut bus, stop, &now, &mut send));
+            let result = connect()
+                .and_then(|mut bus| connection.watch(&mut bus, stop, &now, pull_sink, &mut send));
             if stop.load(Ordering::Acquire) {
                 connection.retire_activity();
                 break;
@@ -245,10 +248,18 @@ impl<'a> Connection<'a> {
 
     fn activity_failed(
         &mut self,
+        bus: &mut dyn SessionBusClient,
         err: GnomeSourceError,
         at: Instant,
         publish: &mut impl FnMut(AdapterUpdate),
     ) {
+        // Losing a well-known name need not close the old owner's connection.
+        // Retire its live IDs on that unique owner before setting up a new pair.
+        if let Some(activity) = &self.activity.service {
+            for remove in activity.watches.removals() {
+                let _ = bus.start_call(remove);
+            }
+        }
         self.activity.due = Some(at + RETRY);
         publish(self.state.observe(at, Observation::Watch(Err(reason(err)))));
         self.retire_activity();
@@ -260,21 +271,6 @@ impl<'a> Connection<'a> {
         if let Some(mut activity) = self.activity.service.take() {
             activity.finish_query(PullOutcome::Failed);
         }
-    }
-
-    fn registration_failed(
-        &mut self,
-        bus: &mut impl SessionBusClient,
-        err: GnomeSourceError,
-        at: Instant,
-        publish: &mut impl FnMut(AdapterUpdate),
-    ) {
-        if let Some(activity) = &self.activity.service {
-            for remove in activity.watches.removals() {
-                let _ = bus.start_call(remove);
-            }
-        }
-        self.activity_failed(err, at, publish);
     }
 
     fn start_due(
@@ -290,7 +286,7 @@ impl<'a> Connection<'a> {
                 return;
             }
             match result {
-                Err(err) => self.activity_failed(err, now(), publish),
+                Err(err) => self.activity_failed(bus, err, now(), publish),
                 Ok(activity) => {
                     self.activity.service = Some(activity);
                     self.activity.due = None;
@@ -303,7 +299,7 @@ impl<'a> Connection<'a> {
                 return;
             }
             if let Err(err) = result {
-                self.registration_failed(bus, err, now(), publish);
+                self.activity_failed(bus, err, now(), publish);
             } else if let Some(reading) = activity.take_ready() {
                 publish(self.state.observe(now(), Observation::Watch(Ok(reading))));
             }
@@ -372,6 +368,7 @@ impl<'a> Connection<'a> {
         bus: &mut impl SessionBusClient,
         stop: &AtomicBool,
         now: &impl Fn() -> Instant,
+        pull_sink: Option<&dyn UpdateSink>,
         publish: &mut impl FnMut(AdapterUpdate),
     ) -> Result<(), SessionBusError> {
         bus.add_signal_match(OWNER_CHANGES)?;
@@ -402,7 +399,10 @@ impl<'a> Connection<'a> {
                 matches!(
                     a.measurement,
                     Some(Measurement {
-                        phase: Phase::Received(..),
+                        phase: Phase::Received {
+                            waiting_for_space: false,
+                            ..
+                        },
                         ..
                     })
                 )
@@ -438,7 +438,7 @@ impl<'a> Connection<'a> {
                     activity.registration = None;
                     if let Err(err) = activity.watches.accept(result) {
                         if bus.is_connected() {
-                            self.registration_failed(bus, err, at, publish);
+                            self.activity_failed(bus, err, at, publish);
                         }
                     } else if let Some(reading) = activity.take_ready() {
                         if bus.is_connected() {
@@ -508,7 +508,7 @@ impl<'a> Connection<'a> {
                         .as_ref()
                         .is_some_and(SessionManager::reconciling_change)
                     {
-                        self.commit_measurement(publish);
+                        self.commit_measurement(pull_sink);
                     }
                 }
             }
@@ -516,29 +516,51 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    fn commit_measurement(&mut self, publish: &mut impl FnMut(AdapterUpdate)) {
+    fn commit_measurement(&mut self, sink: Option<&dyn UpdateSink>) {
         let Some(activity) = self.activity.service.as_mut() else {
             return;
         };
         let Some(Measurement {
-            phase: Phase::Received(at, last),
-            ..
-        }) = activity.measurement.as_ref()
+            request,
+            phase:
+                Phase::Received {
+                    at,
+                    last,
+                    waiting_for_space,
+                },
+        }) = activity.measurement.as_mut()
         else {
             return;
         };
-        let (at, last) = (*at, *last);
-        let request = activity.measurement.take().unwrap().request;
-        if !request.is_cancelled() {
-            if let Some(update) = self.state.measurement(at, last) {
-                publish(update);
+        if request.is_cancelled() {
+            activity.finish_query(PullOutcome::Cancelled);
+            return;
+        }
+        // Only commit the reading and failure count if the ordinary queue
+        // accepts this pull. Push events can still supersede it while full.
+        let mut next = self.state.clone();
+        if let Some(update) = next.measurement(*at, *last) {
+            let sink = sink.expect("activity measurement sink");
+            match sink.try_send_pull(request, update) {
+                Ok(true) => {}
+                Ok(false) => return activity.finish_query(PullOutcome::Cancelled),
+                Err(TrySendError::Disconnected(_)) => {
+                    return activity.finish_query(PullOutcome::Failed)
+                }
+                Err(TrySendError::Full(_)) => {
+                    // Use the normal bus wait before retrying instead of spinning.
+                    *waiting_for_space = true;
+                    return;
+                }
             }
         }
-        request.complete(if last.is_some() {
+        *self.state = next;
+        let outcome = if last.is_some() {
             PullOutcome::Updated
         } else {
             PullOutcome::Failed
-        });
+        };
+        activity.finish_query(outcome);
     }
 
     fn dispatch(
@@ -567,7 +589,7 @@ impl<'a> Connection<'a> {
                     publish(self.state.observe(at, observation));
                     activity.finish_query(PullOutcome::Unchanged);
                 }
-                Err(err) if bus.is_connected() => self.activity_failed(err, at, publish),
+                Err(err) if bus.is_connected() => self.activity_failed(bus, err, at, publish),
                 _ => {}
             }
         }

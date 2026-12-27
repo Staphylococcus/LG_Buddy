@@ -238,7 +238,11 @@ pub(super) struct Measurement {
 pub(super) enum Phase {
     Arming,
     Reading(PendingCall),
-    Received(Instant, Option<Instant>),
+    Received {
+        at: Instant,
+        last: Option<Instant>,
+        waiting_for_space: bool,
+    },
 }
 
 impl Measurement {
@@ -247,7 +251,11 @@ impl Measurement {
             .and_then(|r| r.single_u64())
             .ok()
             .and_then(|ms| at.checked_sub(Duration::from_millis(ms)));
-        Phase::Received(at, last)
+        Phase::Received {
+            at,
+            last,
+            waiting_for_space: false,
+        }
     }
 }
 

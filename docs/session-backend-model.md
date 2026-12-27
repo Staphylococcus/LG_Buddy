@@ -526,6 +526,8 @@ Notes:
 - The worker registers a persistent idle watch at the engine's interval
   and a one-shot input watch. Both require nonzero IDs. The readiness
   probe uses the default interval and removes every watch it acquired.
+  If Mutter gives up its bus name while the connection stays open, the worker
+  asks the original unique owner to remove live watches before retrying.
 - The first input consumes the one-shot watch. During ordinary activity the
   worker waits for idle before rearming. It makes no periodic idle reads.
   Only the current owner and watch ID can report input. Registration,
@@ -544,6 +546,10 @@ Notes:
   measurement. On release the worker preserves the current reading, publishes
   `Push` and `Clear` together and ensures an input watch is live. Mutter's
   counter reset alone supplies no input event.
+- When the runner's ordinary queue fills, the worker keeps the idle reply
+  and its receipt time while it processes other D-Bus events. It retries
+  publication without another idle read. Only an accepted update changes
+  the stored reading, so cancellation cannot leak it into a later release.
 - LG Buddy owns the configured timeout value for this backend.
 - LG Buddy owns one inactivity deadline. Desktop, auxiliary, active, and wake
   activity reports reset it; expiry after `screen_idle_timeout` triggers blanking.

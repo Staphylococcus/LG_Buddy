@@ -5,6 +5,7 @@ use crate::session::activity::{ActivityObservation, ActivityState, ObservationMo
 use crate::sources::desktop::{AdapterUpdate, SourceId};
 use std::time::Instant;
 
+#[derive(Clone)]
 pub(super) enum ManagerReading {
     IsInhibited(bool),
     Absent,
@@ -19,7 +20,7 @@ pub(super) enum Observation {
     Disconnected(String),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct GnomeState {
     watch: Option<(Instant, Result<ActivityState, String>)>,
     manager: Option<(Instant, ManagerReading)>,
