@@ -623,9 +623,12 @@ impl PrivateSession {
     }
 
     fn next_call(&self, member: &str) -> Message {
+        Self::next_call_on(&self.service, member)
+    }
+
+    fn next_call_on(service: &Connection, member: &str) -> Message {
         loop {
-            let msg = self
-                .service
+            let msg = service
                 .channel()
                 .blocking_pop_message(Duration::from_secs(5))
                 .unwrap()
@@ -860,6 +863,60 @@ fn inhibitor_change_before_reply_survives_mutter_rearm() {
                 .append1(true),
         );
         assert_eq!(session.receive().inhibition, Some(Inhibited));
+    });
+}
+
+#[test]
+fn mutter_replacement_rejects_queued_wake_before_screen_saver_reacquisition() {
+    with_private_session(Instant::now(), |session| {
+        session.startup();
+        let pending = session.refresh();
+        let replacement = Connection::new_address(session.daemon.address()).unwrap();
+        // Queue the successor so releasing Mutter transfers the name directly.
+        replacement
+            .request_name(GNOME_IDLE_MONITOR_NAME, false, false, false)
+            .unwrap();
+        let (resume, wait) = mpsc::channel();
+        session.pause.send(wait).unwrap();
+        session.wake_screen();
+        assert_eq!(session.receive().wake, Some(WakeEvent::WakeRequested));
+
+        // Queue the whole sequence before the worker can look up either owner.
+        session
+            .service
+            .release_name(GNOME_SCREEN_SAVER_NAME)
+            .unwrap();
+        session
+            .service
+            .release_name(GNOME_IDLE_MONITOR_NAME)
+            .unwrap();
+        session.wake_screen();
+        session
+            .service
+            .request_name(GNOME_SCREEN_SAVER_NAME, false, false, true)
+            .unwrap();
+        session.send(pending.method_return().append1(false));
+        resume.send(()).unwrap();
+
+        let loss = session.receive();
+        assert!(matches!(
+            loss.activity,
+            Some(ActivityObservation::Unavailable(_))
+        ));
+        let watch = PrivateSession::next_call_on(&replacement, "AddUserActiveWatch");
+        // The reply follows the stale wake on the same connection. No wake
+        // may precede the confirmed release, even while the new watch is pending.
+        let release = session.receive();
+        assert_eq!(release.inhibition, Some(Clear), "{release:?}");
+        assert_eq!(release.wake, None);
+        session.wake_screen();
+        assert_eq!(session.receive().wake, Some(WakeEvent::WakeRequested));
+        replacement
+            .channel()
+            .send(watch.method_return().append1(8u32))
+            .unwrap();
+        replacement.channel().flush();
+        assert_eq!(session.receive().activity, Some(ready()));
     });
 }
 

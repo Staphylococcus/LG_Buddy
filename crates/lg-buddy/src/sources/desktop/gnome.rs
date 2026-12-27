@@ -68,23 +68,13 @@ enum WatchState {
 }
 
 struct Activity {
-    screen_saver: TrustedScreenSaverSignals,
     watch: GnomeActivityWatch,
     state: WatchState,
 }
 
 impl Activity {
     fn connect(bus: &mut impl SessionBusClient) -> Result<Self, GnomeSourceError> {
-        if !gnome_service_status_from_session_bus(bus).can_start() {
-            return Err(GnomeSourceError::Unavailable(
-                GNOME_REQUIRED_SERVICES_REASON,
-            ));
-        }
-        let owner = resolve_screen_saver_owner(bus).map_err(|err| {
-            GnomeSourceError::Failed(format!("failed to resolve GNOME ScreenSaver owner: {err}"))
-        })?;
         let mut activity = Self {
-            screen_saver: TrustedScreenSaverSignals::new(Some(owner)),
             watch: GnomeActivityWatch::resolve(bus)?,
             state: WatchState::Inactive,
         };
@@ -144,11 +134,6 @@ impl Activity {
             if bus.is_connected() {
                 self.arm(bus, WatchState::Rearming)?;
             }
-        }
-        match self.screen_saver.observe(signal) {
-            Some(SessionEvent::Active) => publish(WakeEvent::ProviderActive),
-            Some(SessionEvent::WakeRequested) => publish(WakeEvent::WakeRequested),
-            _ => {}
         }
         Ok(())
     }
@@ -667,7 +652,6 @@ mod tests {
         let mut activity = Activity {
             state: super::WatchState::Armed,
             watch: GnomeActivityWatch::connect(&mut bus).unwrap(),
-            screen_saver: TrustedScreenSaverSignals::new(Some(":1.42".into())),
         };
         let mut observations = Vec::new();
         while let Ok(Some(signal)) = bus.process(Duration::ZERO) {
@@ -700,7 +684,6 @@ mod tests {
         let mut activity = Activity {
             state: super::WatchState::Armed,
             watch,
-            screen_saver: TrustedScreenSaverSignals::new(Some(":1.42".into())),
         };
         let result = activity.observe(&mut FakeSessionBus::default(), &change, |_| {
             panic!("owner loss is not activity")
@@ -718,7 +701,6 @@ mod tests {
                 owner: ":1.42".into(),
                 id: 7,
             },
-            screen_saver: TrustedScreenSaverSignals::new(Some(":1.42".into())),
         };
         let mut observations = Vec::new();
         let result = activity.observe(&mut FakeSessionBus::default(), &watch_fired(7), |wake| {

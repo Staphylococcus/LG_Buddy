@@ -2,11 +2,14 @@
 use super::inhibition::{self, SessionManager, RECONCILE_INTERVAL};
 use super::state::{GnomeState, ManagerReading, Observation};
 use super::{
-    Activity, ACTIVITY_SIGNALS, GNOME_BUS_PROCESS_INTERVAL, GNOME_IDLE_MONITOR_NAME,
-    GNOME_SCREEN_SAVER_NAME, GNOME_SHELL_NAME, OWNER_CHANGES,
+    gnome_service_status_from_session_bus, resolve_screen_saver_owner, Activity, GnomeSourceError,
+    TrustedScreenSaverSignals, ACTIVITY_SIGNALS, GNOME_BUS_PROCESS_INTERVAL,
+    GNOME_IDLE_MONITOR_NAME, GNOME_REQUIRED_SERVICES_REASON, GNOME_SCREEN_SAVER_NAME,
+    GNOME_SHELL_NAME, OWNER_CHANGES,
 };
 use crate::inhibition::{InhibitionStatus, PushInhibition};
-use crate::session::activity::{ActivityObservation, PushActivity};
+use crate::session::activity::{ActivityObservation, PushActivity, WakeEvent};
+use crate::session::SessionEvent;
 use crate::session_bus::{
     new_session_bus_client, parse_name_owner_changed_signal, BusEvent, BusSignal, BusSignalMatch,
     SessionBusClient, SessionBusError, DBUS_SERVICE_NAME,
@@ -160,6 +163,7 @@ impl<T> Capability<T> {
 
 struct Connection {
     activity: Capability<Activity>,
+    screen_saver: Option<TrustedScreenSaverSignals>,
     manager: Capability<SessionManager>,
 }
 
@@ -167,11 +171,37 @@ impl Connection {
     fn new(source: &GnomeSource, now: Instant) -> Self {
         Self {
             activity: Capability::new(ACTIVITY_SIGNALS, source.activity.as_ref().map(|_| now)),
+            screen_saver: None,
             manager: Capability::new(
                 inhibition::subscriptions(),
                 source.inhibition.as_ref().map(|_| now),
             ),
         }
+    }
+
+    fn start_activity(
+        &mut self,
+        bus: &mut impl SessionBusClient,
+    ) -> Result<Activity, GnomeSourceError> {
+        self.activity
+            .subscribe(bus)
+            .map_err(|error| GnomeSourceError::Failed(reason(error)))?;
+        if !gnome_service_status_from_session_bus(bus).can_start() {
+            return Err(GnomeSourceError::Unavailable(
+                GNOME_REQUIRED_SERVICES_REASON,
+            ));
+        }
+        // Seed trust once per connection. A later lookup during a Mutter retry
+        // could see a reacquisition ahead of signals still in the queue.
+        if self.screen_saver.is_none() {
+            let owner = resolve_screen_saver_owner(bus).map_err(|err| {
+                GnomeSourceError::Failed(format!(
+                    "failed to resolve GNOME ScreenSaver owner: {err}"
+                ))
+            })?;
+            self.screen_saver = Some(TrustedScreenSaverSignals::new(Some(owner)));
+        }
+        Activity::connect(bus)
     }
 
     fn refresh(
@@ -205,7 +235,7 @@ impl Connection {
 
     fn activity_failed(
         &mut self,
-        err: super::GnomeSourceError,
+        err: GnomeSourceError,
         at: Instant,
         observe: &mut impl FnMut(Instant, Observation),
     ) {
@@ -222,11 +252,7 @@ impl Connection {
     ) {
         let at = now();
         if self.activity.due.is_some_and(|due| at >= due) {
-            let result = self
-                .activity
-                .subscribe(bus)
-                .map_err(|error| super::GnomeSourceError::Failed(reason(error)))
-                .and_then(|()| Activity::connect(bus));
+            let result = self.start_activity(bus);
             if !bus.is_connected() {
                 return;
             }
@@ -365,6 +391,17 @@ impl Connection {
         at: Instant,
         observe: &mut impl FnMut(Instant, Observation),
     ) {
+        if let Some(screen_saver) = &mut self.screen_saver {
+            match screen_saver.observe(signal) {
+                Some(SessionEvent::Active) => {
+                    observe(at, Observation::Wake(WakeEvent::ProviderActive))
+                }
+                Some(SessionEvent::WakeRequested) => {
+                    observe(at, Observation::Wake(WakeEvent::WakeRequested))
+                }
+                _ => {}
+            }
+        }
         if let Some(activity) = &mut self.activity.service {
             let result = activity.observe(bus, signal, |wake| {
                 observe(at, Observation::Wake(wake));
