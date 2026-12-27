@@ -97,6 +97,7 @@ impl SourceAdapter for FakeSource {
 struct Screen {
     off: Vec<RuntimeEvent>,
     on: Vec<RuntimeEvent>,
+    restore: Option<Box<dyn Fn(RuntimeEvent)>>,
     blocked: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     during_restore: Option<(UpdateSender, AdapterUpdate)>,
     stalled: bool,
@@ -117,6 +118,9 @@ impl SessionActionExecutor for Screen {
     }
     fn screen_on(&mut self, event: RuntimeEvent) -> Result<String, RunError> {
         self.on.push(event);
+        if let Some(restore) = &self.restore {
+            restore(event);
+        }
         if let Some((sender, update)) = self.during_restore.take() {
             sender.send(update).unwrap();
         }
@@ -332,6 +336,102 @@ fn check_lock_grace_with_backlog(occupied: usize) {
         Some(Duration::from_secs(9))
     );
     assert_eq!(*f.probes[0].watch.lock().unwrap(), None);
+}
+
+#[test]
+fn saturated_queue_preserves_aggressive_restore_across_mutter_replacement() {
+    use crate::config::{MacAddress, ScreenRestorePolicy};
+    use crate::events::RuntimeEventKind;
+    use crate::screen::{run_screen_on_with_event, ScreenOnDeps};
+    use crate::sources::desktop::gnome::worker_tests::wakes_across_mutter_replacement;
+    use crate::tv::test_support::FakeTvClient;
+
+    struct NoFallback;
+    impl crate::wol::WakeOnLanSender for NoFallback {
+        fn send_magic_packet(&self, _: &MacAddress) -> Result<(), crate::wol::WakeOnLanError> {
+            panic!("direct unblank should succeed")
+        }
+    }
+
+    // Compare the same wake sequence before and after repeated compaction.
+    // At equal timestamps, the watch change still separates the two bursts.
+    let tick = Duration::from_millis(10);
+    for (refreshes, step) in [
+        (0, tick),
+        (native::QUEUE_SIZE, tick),
+        (native::QUEUE_SIZE, Duration::ZERO),
+    ] {
+        let mut f = Fixture::with_sources(ScreenBackend::Gnome, &[SourceId::Gnome]);
+        let mut config = honoring_config();
+        config.screen_restore_policy = ScreenRestorePolicy::Aggressive;
+        let marker = ScreenOwnershipMarker::new(
+            std::env::temp_dir().join(format!("lg-buddy-no-marker-{}", std::process::id())),
+        );
+        assert!(!marker.exists());
+        let tv = FakeTvClient::new("aggressive-restore");
+        tv.set_screen_on(false);
+        let client = tv.clone();
+        f.dispatcher.executor.restore = Some(Box::new(move |event| {
+            run_screen_on_with_event(
+                &mut io::sink(),
+                &config,
+                &marker,
+                ScreenOnDeps {
+                    tv_client: &client,
+                    wol_sender: &NoFallback,
+                    sleeper: &crate::screen::ThreadSleeper,
+                    phase_provider: &mut crate::runtime_phase::NoopRuntimePhaseProvider,
+                    lifecycle_status: &crate::screen::NoopSystemLifecycleStatusProvider,
+                },
+                event,
+            )
+            .unwrap();
+        }));
+
+        // Initial watch readiness and IsInhibited fill the final two FIFO slots.
+        for _ in 0..native::QUEUE_SIZE - 2 {
+            f.runner
+                .sender
+                .send(RunnerMessage::Diagnostic("busy".into()))
+                .unwrap();
+        }
+        let events = wakes_across_mutter_replacement(refreshes, step);
+        let [_, _, first, loss, ready, input, last, ..] = events.as_slice() else {
+            panic!("missing worker updates");
+        };
+        assert_eq!(first.wake, Some(WakeEvent::WakeRequested));
+        assert!(matches!(
+            loss.activity,
+            Some(ActivityObservation::Unavailable(_))
+        ));
+        assert!(matches!(
+            ready.activity,
+            Some(ActivityObservation::Available { .. })
+        ));
+        assert_eq!(input.wake, Some(WakeEvent::IndependentInput));
+        assert_eq!(last.wake, Some(WakeEvent::WakeRequested));
+        let latest = last.observed_at;
+        let now = events.last().unwrap().observed_at;
+        for update in events {
+            f.updates.send(update).unwrap();
+        }
+        f.runner
+            .process_ready(&mut io::sink(), &mut f.dispatcher, || now)
+            .unwrap();
+        assert_eq!(
+            f.dispatcher.executor.on,
+            [RuntimeEvent::new(
+                EventSource::DesktopSession,
+                RuntimeEventKind::ScreenWakeRequested,
+            )],
+            "refreshes={refreshes}, step={step:?}"
+        );
+        assert!(tv.state_snapshot().screen_on);
+        assert_eq!(
+            f.runner.engine.time_until_action(now),
+            Some(latest + TIMEOUT - now)
+        );
+    }
 }
 
 #[test]

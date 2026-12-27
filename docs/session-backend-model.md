@@ -253,9 +253,11 @@ keep their ordinary queue positions.
 
 Within each uninterrupted burst of wakes, the runner keeps the latest timestamp
 per source and kind and processes wakes in timestamp order. When the batch
-reaches 64 observations, the runner retains whole updates in arrival order
-for the latest wakes, availability, pending check cancellation and inhibition
-history. It keeps the observations that distinguish release from recovery.
+reaches 64 observations, the runner preserves the first wake burst and the
+change that ends it. This keeps the initial restore decision intact while
+the latest wake timestamps set the idle deadline. The runner retains whole
+updates in arrival order for availability, pending check cancellation and
+inhibition history, including the observations that distinguish release from recovery.
 The inactivity engine decides how each observation affects policy. Overlapping
 reports do not extend a deadline beyond their observation times or repeat a restore.
 The engine retains valid input history across connection failures.

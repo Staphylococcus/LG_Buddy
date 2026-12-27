@@ -40,9 +40,26 @@ impl DesktopBatch {
     fn compact(&mut self) {
         // Only GNOME pushes and standalone desktop wakes can share this
         // tail. Retain whole observations, in arrival order, across bursts.
-        // Six wake keys, two availability states and five inhibition entries
-        // need at most 39 slots even with two predecessors per retained Clear.
         let mut keep = [false; QUEUE_SIZE];
+
+        // The first wake can trigger a restore. Keep its whole burst so take()
+        // sorts the same events, and keep the change that ends it so later
+        // wakes cannot merge into it, even across repeated compactions.
+        for (i, update) in self
+            .0
+            .iter()
+            .enumerate()
+            .skip_while(|(_, u)| u.wake.is_none())
+        {
+            keep[i] = true;
+            if !ActivityContributions::can_coalesce(update) {
+                break;
+            }
+        }
+
+        // At most six standalone wakes above, plus six latest wake keys,
+        // one boundary, two availability states and five inhibition entries.
+        // Even with two predecessors per retained Clear, this needs <= 48 slots.
         let mut wakes = BTreeMap::new();
         let mut availability = [None; 2];
         for (i, update) in self.0.iter().enumerate() {

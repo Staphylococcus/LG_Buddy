@@ -66,6 +66,7 @@ fn change(sender: &str, member: &str) -> Step {
 
 struct Script {
     disconnected: bool,
+    step_duration: Duration,
     mutter: Option<String>,
     manager: Option<String>,
     readings: VecDeque<bool>,
@@ -75,6 +76,7 @@ struct Script {
 fn script(readings: &[bool], events: impl IntoIterator<Item = Step>) -> Script {
     Script {
         disconnected: false,
+        step_duration: Duration::from_millis(10),
         mutter: Some(MUTTER.into()),
         manager: (!readings.is_empty()).then(|| SESSION.into()),
         readings: readings.iter().copied().collect(),
@@ -165,7 +167,7 @@ impl SessionBusClient for Bus<'_> {
                 Some(signal)
             }
             _ => {
-                self.clock.set(self.clock.get() + Duration::from_millis(10));
+                self.clock.set(self.clock.get() + self.script.step_duration);
                 self.script.events.pop_front()
             }
         };
@@ -546,6 +548,34 @@ fn inhibition_only_uses_no_activity_services_and_activity_failure_keeps_inhibiti
         }
         assert!(wakes(&events).is_empty());
     }
+}
+
+pub(crate) fn wakes_across_mutter_replacement(
+    refreshes: usize,
+    step_duration: Duration,
+) -> Vec<AdapterUpdate> {
+    let mut steps = vec![
+        Step::Quiet,
+        provider(SAVER, "WakeUpScreen"),
+        owner(GNOME_IDLE_MONITOR_NAME, MUTTER, ":1.20"),
+        input(":1.20", 2),
+        provider(SAVER, "WakeUpScreen"),
+        // A later replacement supersedes both earlier availability readings.
+        owner(GNOME_IDLE_MONITOR_NAME, ":1.20", ":1.21"),
+    ];
+    let mut readings = vec![false];
+    for _ in 0..refreshes {
+        steps.extend([
+            change(SESSION, "InhibitorAdded"),
+            Step::Quiet,
+            change(SESSION, "InhibitorRemoved"),
+            Step::Quiet,
+        ]);
+        readings.extend([true, false]);
+    }
+    let mut bus = script(&readings, steps);
+    bus.step_duration = step_duration;
+    run(true, [bus]).events
 }
 
 // Exercise the same worker loop as the native runner. The bus delivers one
