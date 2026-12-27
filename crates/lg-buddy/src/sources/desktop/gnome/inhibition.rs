@@ -8,8 +8,8 @@ use crate::inhibition::{
 };
 use crate::session_bus::{
     get_name_owner, name_owner_call, new_session_bus_client, parse_name_owner_changed_signal,
-    BusMethodCall, BusSignal, BusSignalMatch, BusValue, SessionBusClient, SessionBusError,
-    DBUS_SERVICE_NAME,
+    BusCall, BusMethodCall, BusReply, BusSignal, BusSignalMatch, BusValue, PendingCall,
+    SessionBusClient, SessionBusError, DBUS_SERVICE_NAME,
 };
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
@@ -89,12 +89,30 @@ pub(super) fn subscriptions() -> [BusSignalMatch<'static>; 2] {
 
 pub(super) struct SessionManager {
     owner: String,
-    pub(super) pending: Option<Snapshot>,
+    refresh: Refresh,
 }
 
+enum Refresh {
+    Idle,
+    Reading(PendingCall),
+    Validating(PendingCall, Snapshot),
+    Draining(Snapshot),
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Snapshot {
     pub(super) observed_at: Instant,
-    pub(super) status: InhibitionStatus,
+    inhibited: bool,
+}
+
+impl Snapshot {
+    pub(super) fn status(self) -> InhibitionStatus {
+        if self.inhibited {
+            InhibitionStatus::Inhibited
+        } else {
+            InhibitionStatus::Clear
+        }
+    }
 }
 
 impl SessionManager {
@@ -106,41 +124,84 @@ impl SessionManager {
         }
         Ok(Some(Self {
             owner: get_name_owner(bus, SERVICE)?,
-            pending: None,
+            refresh: Refresh::Idle,
         }))
     }
 
-    pub(super) fn owner(&self) -> &str {
-        &self.owner
+    pub(super) fn idle(&self) -> bool {
+        matches!(self.refresh, Refresh::Idle)
+    }
+
+    pub(super) fn pending_call(&self) -> Option<PendingCall> {
+        match self.refresh {
+            Refresh::Reading(call) | Refresh::Validating(call, _) => Some(call),
+            _ => None,
+        }
+    }
+
+    pub(super) fn draining(&self) -> bool {
+        matches!(self.refresh, Refresh::Draining(_))
+    }
+
+    pub(super) fn take_snapshot(&mut self) -> Option<Snapshot> {
+        if let Refresh::Draining(snapshot) = self.refresh {
+            self.refresh = Refresh::Idle;
+            Some(snapshot)
+        } else {
+            None
+        }
     }
 
     pub(super) fn read(
-        owner: &str,
+        &mut self,
         bus: &mut impl SessionBusClient,
         now: &impl Fn() -> Instant,
-        mut dispatch: impl FnMut(&mut dyn SessionBusClient, BusSignal) -> bool,
-    ) -> Result<Option<Snapshot>, SessionBusError> {
-        let call = BusMethodCall::new(owner, PATH, SERVICE, "IsInhibited")
+    ) -> Result<(), SessionBusError> {
+        let call = BusMethodCall::new(&self.owner, PATH, SERVICE, "IsInhibited")
             .with_body(vec![BusValue::U32(IDLE_FLAG)]);
-        let Some(reply) = bus.call_with_signals(call, &mut dispatch)? else {
-            return Ok(None);
+        match bus.start_call(call)? {
+            BusCall::Ready(reply) => self.validate(bus, reply, now())?,
+            BusCall::Pending(call) => self.refresh = Refresh::Reading(call),
+        }
+        Ok(())
+    }
+
+    pub(super) fn reply(
+        &mut self,
+        bus: &mut impl SessionBusClient,
+        reply: BusReply,
+        at: Instant,
+    ) -> Result<(), SessionBusError> {
+        match self.refresh {
+            Refresh::Reading(_) => self.validate(bus, reply, at),
+            Refresh::Validating(_, snapshot) => self.confirm(reply, snapshot),
+            _ => unreachable!("only a pending request can receive a reply"),
+        }
+    }
+
+    fn validate(
+        &mut self,
+        bus: &mut impl SessionBusClient,
+        reply: BusReply,
+        observed_at: Instant,
+    ) -> Result<(), SessionBusError> {
+        let snapshot = Snapshot {
+            observed_at,
+            inhibited: reply.single_bool()?,
         };
-        let inhibited = reply.single_bool()?;
-        let observed_at = now();
-        let Some(current) = bus.call_with_signals(name_owner_call(SERVICE), &mut dispatch)? else {
-            return Ok(None);
-        };
-        if current.single_string()? != owner {
+        match bus.start_call(name_owner_call(SERVICE))? {
+            BusCall::Ready(current) => self.confirm(current, snapshot)?,
+            BusCall::Pending(call) => self.refresh = Refresh::Validating(call, snapshot),
+        }
+        Ok(())
+    }
+
+    fn confirm(&mut self, current: BusReply, snapshot: Snapshot) -> Result<(), SessionBusError> {
+        if current.single_string()? != self.owner {
             return Err(owner_changed());
         }
-        Ok(Some(Snapshot {
-            observed_at,
-            status: if inhibited {
-                InhibitionStatus::Inhibited
-            } else {
-                InhibitionStatus::Clear
-            },
-        }))
+        self.refresh = Refresh::Draining(snapshot);
+        Ok(())
     }
 
     pub(super) fn needs_refresh(&self, signal: &BusSignal) -> Result<bool, SessionBusError> {

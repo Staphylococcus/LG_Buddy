@@ -64,6 +64,7 @@ fn change(sender: &str, member: &str) -> Step {
 }
 
 struct Script {
+    disconnected: bool,
     mutter: Option<String>,
     manager: Option<String>,
     readings: VecDeque<bool>,
@@ -72,6 +73,7 @@ struct Script {
 
 fn script(readings: &[bool], events: impl IntoIterator<Item = Step>) -> Script {
     Script {
+        disconnected: false,
         mutter: Some(MUTTER.into()),
         manager: (!readings.is_empty()).then(|| SESSION.into()),
         readings: readings.iter().copied().collect(),
@@ -89,6 +91,10 @@ struct Bus<'a> {
 }
 
 impl SessionBusClient for Bus<'_> {
+    fn is_connected(&self) -> bool {
+        !self.script.disconnected
+    }
+
     fn name_has_owner(&mut self, name: &str) -> Result<bool, SessionBusError> {
         if name == MANAGER {
             assert!(self.matches.iter().any(|m| m == "InhibitorAdded"));
@@ -162,7 +168,11 @@ impl SessionBusClient for Bus<'_> {
                 Ok(Some(signal))
             }
             Some(Step::Quiet) => Ok(None),
-            Some(Step::Disconnect) => Err(SessionBusError::Transport("disconnected".into())),
+            Some(Step::Disconnect) => {
+                self.script.disconnected = true;
+                Err(SessionBusError::Transport("disconnected".into()))
+            }
+            None if self.script.disconnected => Ok(None),
             None => {
                 assert!(self.script.readings.is_empty(), "missed a refresh");
                 self.stop.store(true, Ordering::SeqCst);
@@ -170,6 +180,23 @@ impl SessionBusClient for Bus<'_> {
             }
         }
     }
+}
+
+fn inhibition_gate(source: &GnomeSource) -> Inhibition {
+    let config =
+        crate::config::parse_config("tv_ip=192.168.1.42\ntv_mac=aa:bb:cc:dd:ee:ff\ninput=HDMI_1\nscreen_honor_idle_inhibitors=enabled\n")
+            .unwrap();
+    Inhibition::from_capabilities(
+        &config,
+        Duration::from_secs(10),
+        [(
+            SourceId::Gnome,
+            InhibitionCapabilities {
+                push: source.push_inhibition(),
+                pull: None,
+            },
+        )],
+    )
 }
 
 struct History {
@@ -187,20 +214,7 @@ fn run(activity: bool, scripts: impl IntoIterator<Item = Script>) -> History {
     let stop = AtomicBool::new(false);
     let clock = Cell::new(Instant::now());
     let mut seen = Vec::new();
-    let config =
-        crate::config::parse_config("tv_ip=192.168.1.42\ntv_mac=aa:bb:cc:dd:ee:ff\ninput=HDMI_1\n")
-            .unwrap();
-    let mut gate = Inhibition::from_capabilities(
-        &config,
-        Duration::from_secs(10),
-        [(
-            SourceId::Gnome,
-            InhibitionCapabilities {
-                push: Some(manager.clone()),
-                pull: None,
-            },
-        )],
-    );
+    let mut gate = inhibition_gate(&source);
     let mut activity_ready = false;
     let mut manager_ready = false;
     source.run_with(
@@ -350,6 +364,37 @@ fn disconnect_during_refresh_reports_both_losses_then_reconnects_with_new_owners
     assert_eq!(events[3].inhibition, Some(Clear));
     assert_eq!(events[4].wake, Some(WakeEvent::IndependentInput));
     assert!(events[1].observed_at < events[4].observed_at);
+}
+
+#[test]
+fn disconnecting_read_drains_buffered_input_before_the_shared_loss() {
+    // The failed transport read leaves an earlier watch signal in libdbus.
+    // A subsequent process() can still dequeue it without a live connection.
+    let first = script(
+        &[true, false],
+        [
+            Step::Quiet,
+            change(SESSION, "InhibitorRemoved"),
+            Step::Disconnect,
+            input(MUTTER, 1),
+        ],
+    );
+    let second = script(&[false], [Step::Quiet]);
+    let History {
+        events,
+        last_release,
+    } = run(true, [first, second]);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0].inhibition, Some(Inhibited));
+    assert_eq!(events[1].wake, Some(WakeEvent::IndependentInput));
+    assert!(matches!(
+        events[2].activity,
+        Some(ActivityObservation::Unavailable(_))
+    ));
+    assert!(matches!(events[2].inhibition, Some(Unavailable(_))));
+    assert_eq!(events[3].activity, Some(ready()));
+    assert_eq!(events[3].inhibition, Some(Clear));
+    assert_eq!(last_release, None);
 }
 
 #[test]
@@ -516,6 +561,7 @@ fn shared_disconnect_during_rearm_keeps_the_firing_and_reports_one_loss() {
 }
 
 struct PrivateSession {
+    gate: Inhibition,
     service: Connection,
     daemon: PrivateDbusDaemon,
     clock_ms: std::sync::Arc<AtomicU64>,
@@ -568,8 +614,10 @@ impl PrivateSession {
         self.next_call("IsInhibited")
     }
 
-    fn receive(&self) -> AdapterUpdate {
-        self.updates.recv_timeout(Duration::from_secs(5)).unwrap()
+    fn receive(&mut self) -> AdapterUpdate {
+        let update = self.updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        self.gate.apply(&update);
+        update
     }
 }
 
@@ -589,14 +637,16 @@ fn with_private_session(start: Instant, test: impl FnOnce(&mut PrivateSession)) 
     let (tx, updates) = mpsc::channel();
     let clock_ms = std::sync::Arc::new(AtomicU64::new(0));
     std::thread::scope(|scope| {
+        let source = GnomeSource::new(true, true);
         let mut session = PrivateSession {
+            gate: inhibition_gate(&source),
             service,
             daemon,
             updates,
             clock_ms: clock_ms.clone(),
         };
         scope.spawn(move || {
-            GnomeSource::new(true, true).run_with(
+            source.run_with(
                 &AtomicBool::new(false),
                 || Ok(client.take().unwrap()),
                 |stop| stop.store(true, Ordering::Release),
@@ -640,7 +690,8 @@ fn check_method_disconnect(interrupted: &str) {
             session.next_call(interrupted);
         }
         session.daemon.stop_daemon();
-        assert_eq!(session.receive().wake, Some(WakeEvent::IndependentInput));
+        let input = session.receive();
+        assert_eq!(input.wake, Some(WakeEvent::IndependentInput), "{input:?}");
         let loss = session.receive();
         assert!(matches!(
             loss.activity,
@@ -725,5 +776,76 @@ fn owner_loss_while_waiting_discards_the_old_reply_during_recovery() {
         session.send(old.method_return().append1(true));
         session.send(new.method_return().append1(false));
         assert_eq!(session.receive().inhibition, Some(Clear));
+    });
+}
+
+#[test]
+fn is_inhibited_reply_preserves_release_while_mutter_rearm_is_pending() {
+    let start = Instant::now();
+    with_private_session(start, |session| {
+        assert_eq!(session.receive().inhibition, Some(Inhibited));
+        let query = session.refresh();
+        session.clock_ms.store(600, Ordering::Release);
+        session.fire(7);
+        assert_eq!(session.receive().wake, Some(WakeEvent::IndependentInput));
+        let rearm = session.next_call("AddUserActiveWatch");
+
+        // Require publication while Mutter still owes the worker a watch ID.
+        // Only the test controls when the second reply can arrive.
+        session.clock_ms.store(650, Ordering::Release);
+        session.send(query.method_return().append1(false));
+        let release = session.receive();
+        let at = start + Duration::from_millis(650);
+        assert_eq!(release.inhibition, Some(Clear), "{release:?}");
+        assert_eq!(release.observed_at, at);
+        assert_eq!(
+            session.gate.maintained().contributions[0]
+                .diagnostics
+                .last_release_at,
+            Some(at)
+        );
+
+        session.clock_ms.store(1100, Ordering::Release);
+        session.send(rearm.method_return().append1(8u32));
+        session.fire(8);
+        let input = session.receive();
+        assert_eq!(input.wake, Some(WakeEvent::IndependentInput));
+        assert_eq!(input.observed_at, start + Duration::from_millis(1100));
+        session.send(
+            session
+                .next_call("AddUserActiveWatch")
+                .method_return()
+                .append1(9u32),
+        );
+
+        assert!(!session.gate.can_blank(at + Duration::from_millis(9999)));
+        assert!(session.gate.can_blank(at + Duration::from_secs(10)));
+    });
+}
+
+#[test]
+fn a_pending_rearm_does_not_block_a_new_refresh_or_drop_inhibition_on_failure() {
+    with_private_session(Instant::now(), |session| {
+        assert_eq!(session.receive().inhibition, Some(Inhibited));
+        session.fire(7);
+        let rearm = session.next_call("AddUserActiveWatch");
+        assert_eq!(session.receive().wake, Some(WakeEvent::IndependentInput));
+
+        // The old one-shot has fired. Its ID cannot supply another wake.
+        session.fire(7);
+        session.inhibitor_change("InhibitorAdded");
+        let query = session.next_call("IsInhibited");
+        session.send(query.method_return().append1(true));
+        assert_eq!(session.receive().inhibition, Some(Inhibited));
+
+        // A malformed watch reply affects only Mutter.
+        session.send(rearm.method_return().append1(false));
+        let loss = session.receive();
+        assert!(matches!(
+            loss.activity,
+            Some(ActivityObservation::Unavailable(_))
+        ));
+        assert_eq!(loss.inhibition, None);
+        assert!(!session.gate.maintained().allowed);
     });
 }

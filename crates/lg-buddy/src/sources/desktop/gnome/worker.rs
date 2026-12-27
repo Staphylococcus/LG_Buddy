@@ -7,7 +7,7 @@ use super::{
 use crate::inhibition::{InhibitionStatus, PushInhibition};
 use crate::session::activity::{ActivityObservation, ActivityState, ObservationMode, PushActivity};
 use crate::session_bus::{
-    new_session_bus_client, parse_name_owner_changed_signal, BusSignal, BusSignalMatch,
+    new_session_bus_client, parse_name_owner_changed_signal, BusEvent, BusSignal, BusSignalMatch,
     SessionBusClient, SessionBusError, DBUS_SERVICE_NAME,
 };
 use crate::sources::desktop::{
@@ -202,42 +202,47 @@ impl Connection {
         }
     }
 
-    fn draining_snapshot(&self) -> bool {
-        self.manager
-            .service
-            .as_ref()
-            .is_some_and(|m| m.pending.is_some())
-    }
-
     fn refresh(
         &mut self,
         bus: &mut impl SessionBusClient,
         now: &impl Fn() -> Instant,
-        publish: &mut impl FnMut(AdapterUpdate),
     ) -> Result<(), InhibitionStatus> {
         let unavailable = |err| InhibitionStatus::Unavailable(reason(err));
         self.manager.subscribe(bus).map_err(unavailable)?;
         if self.manager.service.is_none() {
             self.manager.service = SessionManager::connect(bus).map_err(unavailable)?;
         }
-        let owner = self
-            .manager
+        self.manager
             .service
-            .as_ref()
+            .as_mut()
             .ok_or(InhibitionStatus::Absent)?
-            .owner()
-            .to_owned();
-        // Keep the ordinary dispatcher live while SessionManager replies.
-        // An owner loss removes the service and cancels this specific read.
-        let result = SessionManager::read(&owner, bus, now, |bus, signal| {
-            self.dispatch(bus, &signal, now(), publish);
-            self.manager.service.is_some() && bus.is_connected()
-        })
-        .map_err(unavailable)?;
-        if let Some(manager) = &mut self.manager.service {
-            manager.pending = result;
-        }
-        Ok(())
+            .read(bus, now)
+            .map_err(unavailable)
+    }
+
+    fn manager_failed(
+        &mut self,
+        status: InhibitionStatus,
+        at: Instant,
+        publish: &mut impl FnMut(AdapterUpdate),
+    ) {
+        self.manager.service = None;
+        self.manager.due = Some(at + RETRY);
+        self.report_inhibition(status, at, publish);
+    }
+
+    fn activity_failed(
+        &mut self,
+        err: super::GnomeSourceError,
+        at: Instant,
+        publish: &mut impl FnMut(AdapterUpdate),
+    ) {
+        self.activity.service = None;
+        self.activity.due = Some(at + RETRY);
+        self.initial_activity = None;
+        let mut loss = AdapterUpdate::new(SourceId::Gnome, at);
+        loss.activity = Some(ActivityObservation::Unavailable(reason(err)));
+        publish(loss);
     }
 
     fn report_inhibition(
@@ -265,9 +270,8 @@ impl Connection {
         }
         while !stop.load(Ordering::Acquire) {
             let at = now();
-            // A blocking call can detect a disconnect before process() has
-            // delivered earlier signals. Drain them through the same dispatcher
-            // before run_with publishes the single shared loss.
+            // libdbus can report a disconnect in the same read that queued
+            // earlier signals. Drain those signals before reporting shared loss.
             if !bus.is_connected() {
                 let Some(signal) = bus.process(DRAIN_INTERVAL)? else {
                     return Err(SessionBusError::Transport(
@@ -289,9 +293,15 @@ impl Connection {
             }
             // An inhibitor change before or after the reply schedules a fresh
             // read. Finish draining this snapshot before starting the next one.
-            if self.manager.due.is_some_and(|due| at >= due) && !self.draining_snapshot() {
+            if self.manager.due.is_some_and(|due| at >= due)
+                && self
+                    .manager
+                    .service
+                    .as_ref()
+                    .is_none_or(SessionManager::idle)
+            {
                 self.manager.due = None;
-                let result = self.refresh(bus, now, publish);
+                let result = self.refresh(bus, now);
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -299,32 +309,66 @@ impl Connection {
                     continue;
                 }
                 if let Err(status) = result {
-                    let at = now();
-                    self.manager.service = None;
-                    self.manager.due = Some(at + RETRY);
-                    self.report_inhibition(status, at, publish);
+                    self.manager_failed(status, now(), publish);
                 }
             }
 
-            // Drain signals queued behind the reply before accepting it.
-            let timeout = if self.draining_snapshot() {
+            // Neither service waits inside the other one's signal handler.
+            // Dropping a service also drops its outstanding request.
+            let rearm = self.activity.service.as_ref().and_then(|a| a.rearm);
+            let manager = self.manager.service.as_ref();
+            let read = manager.and_then(SessionManager::pending_call);
+            let timeout = if manager.is_some_and(SessionManager::draining) {
                 DRAIN_INTERVAL
             } else {
                 GNOME_BUS_PROCESS_INTERVAL
             };
-            let signal = bus.process(timeout)?;
+            let event = match bus.next_event(timeout, &[rearm, read]) {
+                Err(_) if !bus.is_connected() => continue,
+                result => result?,
+            };
             if stop.load(Ordering::Acquire) {
                 break;
             }
             let at = now();
-            if let Some(signal) = signal {
-                self.dispatch(bus, &signal, at, publish);
-            } else if let Some(snapshot) =
-                self.manager.service.as_mut().and_then(|m| m.pending.take())
-            {
-                if self.manager.due.is_none() {
-                    self.manager.due = Some(at + RECONCILE_INTERVAL);
-                    self.report_inhibition(snapshot.status, snapshot.observed_at, publish);
+            match event {
+                Some(BusEvent::Signal(signal)) => self.dispatch(bus, &signal, at, publish),
+                Some(BusEvent::Reply(call, result)) if Some(call) == rearm => {
+                    let activity = self.activity.service.as_mut().expect("pending rearm");
+                    if let Err(err) = activity.rearmed(result) {
+                        self.activity_failed(err, at, publish);
+                    }
+                }
+                Some(BusEvent::Reply(call, result)) if Some(call) == read => {
+                    let manager = self.manager.service.as_mut().expect("pending read");
+                    if let Err(err) = result.and_then(|reply| manager.reply(bus, reply, at)) {
+                        if bus.is_connected() {
+                            self.manager_failed(
+                                InhibitionStatus::Unavailable(reason(err)),
+                                at,
+                                publish,
+                            );
+                        }
+                    }
+                }
+                Some(BusEvent::Reply(..)) => continue,
+                None => {
+                    // Drain queued invalidations before accepting the snapshot.
+                    if let Some(snapshot) = self
+                        .manager
+                        .service
+                        .as_mut()
+                        .and_then(SessionManager::take_snapshot)
+                    {
+                        if self.manager.due.is_none() {
+                            self.manager.due = Some(at + RECONCILE_INTERVAL);
+                            self.report_inhibition(
+                                snapshot.status(),
+                                snapshot.observed_at,
+                                publish,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -345,12 +389,7 @@ impl Connection {
                 publish(input);
             });
             if let Some(err) = result.err().filter(|_| bus.is_connected()) {
-                self.activity.service = None;
-                self.activity.due = Some(at + RETRY);
-                self.initial_activity = None;
-                let mut loss = AdapterUpdate::new(SourceId::Gnome, at);
-                loss.activity = Some(ActivityObservation::Unavailable(reason(err)));
-                publish(loss);
+                self.activity_failed(err, at, publish);
             }
         }
         if !bus.is_connected() {
@@ -361,9 +400,7 @@ impl Connection {
                 Ok(true) => self.manager.due = Some(at),
                 Ok(false) => {}
                 Err(err) => {
-                    self.manager.service = None;
-                    self.manager.due = Some(at + RETRY);
-                    self.report_inhibition(InhibitionStatus::Unavailable(reason(err)), at, publish);
+                    self.manager_failed(InhibitionStatus::Unavailable(reason(err)), at, publish);
                 }
             }
         }
