@@ -427,6 +427,14 @@ pub struct PendingCall {
 }
 
 impl PendingCall {
+    #[cfg(test)]
+    pub(crate) fn scripted(serial: u32, deadline: Instant) -> Self {
+        Self {
+            serial,
+            deadline: Some(deadline),
+        }
+    }
+
     /// Keep matching a late reply by serial without scheduling another timeout.
     pub(crate) fn for_cleanup(self) -> Self {
         Self {

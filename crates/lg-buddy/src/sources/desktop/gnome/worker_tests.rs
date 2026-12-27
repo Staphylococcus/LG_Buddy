@@ -7,7 +7,9 @@ const INTERVAL: Duration = Duration::from_secs(10);
 use crate::inhibition::InhibitionStatus::{self, Absent, Clear, Inhibited, Unavailable};
 use crate::inhibition::{Inhibition, InhibitionCapabilities};
 use crate::session::activity::{ActivityObservation, ActivityState, ObservationMode, WakeEvent};
-use crate::session_bus::{BusReply, DbusSessionBusClient, PrivateDbusDaemon};
+use crate::session_bus::{
+    BusCall, BusEvent, BusReply, DbusSessionBusClient, PendingCall, PrivateDbusDaemon,
+};
 use crate::sources::desktop::{AdapterUpdate, SourceAdapter, SourceId};
 use dbus::{blocking::Connection, Message};
 use std::cell::Cell;
@@ -71,6 +73,10 @@ fn change(sender: &str, member: &str) -> Step {
 }
 
 struct Script {
+    defer: Option<&'static str>,
+    pending: Option<(PendingCall, Instant)>,
+    timed_out: bool,
+    lookup_delay: Duration,
     expected_arms: VecDeque<Instant>,
     disconnected: bool,
     step_duration: Duration,
@@ -83,6 +89,10 @@ struct Script {
 
 fn script(readings: &[bool], events: impl IntoIterator<Item = Step>) -> Script {
     Script {
+        defer: None,
+        pending: None,
+        timed_out: false,
+        lookup_delay: Duration::ZERO,
         expected_arms: VecDeque::new(),
         disconnected: false,
         step_duration: Duration::from_millis(10),
@@ -138,7 +148,10 @@ impl SessionBusClient for Bus<'_> {
                 let owner = match name.as_str() {
                     GNOME_IDLE_MONITOR_NAME => self.script.mutter.as_deref().unwrap(),
                     GNOME_SCREEN_SAVER_NAME => SAVER,
-                    MANAGER => self.script.manager.as_deref().unwrap(),
+                    MANAGER => {
+                        self.clock.set(self.clock.get() + self.script.lookup_delay);
+                        self.script.manager.as_deref().unwrap()
+                    }
                     _ => panic!("unexpected owner lookup {name}"),
                 };
                 BusValue::String(owner.to_owned())
@@ -181,6 +194,43 @@ impl SessionBusClient for Bus<'_> {
         Ok(BusReply::new(vec![value]))
     }
 
+    fn start_call(&mut self, call: BusMethodCall<'_>) -> Result<BusCall, SessionBusError> {
+        if self.script.defer == Some(call.member) {
+            self.script.defer = None;
+            let deadline = self.clock.get() + Duration::from_millis(20);
+            let pending = PendingCall::scripted(1, deadline);
+            self.script.pending = Some((pending, deadline));
+            return Ok(BusCall::Pending(pending));
+        }
+        self.call_method(call).map(BusCall::Ready)
+    }
+
+    fn next_event(
+        &mut self,
+        timeout: Duration,
+        pending: &[Option<PendingCall>],
+    ) -> Result<Option<BusEvent>, SessionBusError> {
+        if let Some(signal) = self.process(timeout)? {
+            return Ok(Some(BusEvent::Signal(signal)));
+        }
+        // Like libdbus, deliver buffered signals first. An expired call keeps
+        // returning a timeout until its consumer stops passing it back.
+        if let Some((call, deadline)) = self.script.pending {
+            if self.clock.get() >= deadline && pending.contains(&Some(call)) {
+                assert!(
+                    !self.script.timed_out,
+                    "worker requested the same expired call twice"
+                );
+                self.script.timed_out = true;
+                return Ok(Some(BusEvent::Reply(
+                    call,
+                    Err(SessionBusError::ReplyTimeout(Duration::from_millis(20))),
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     fn process(&mut self, timeout: Duration) -> Result<Option<BusSignal>, SessionBusError> {
         // A nonblocking drain only sees events already in the queue.
         let step = match self.script.events.front() {
@@ -198,6 +248,12 @@ impl SessionBusClient for Bus<'_> {
                 Some(signal)
             }
             Some(Step::NextInput(id)) => {
+                // A missing one-shot cannot deliver input during this wait.
+                if *id != IDLE && *id > self.next_watch {
+                    self.script.events.pop_front();
+                    self.clock.set(self.clock.get() + timeout);
+                    return Ok(None);
+                }
                 self.clock
                     .set(self.clock.get() + Duration::from_micros(500));
                 let signal = input(MUTTER, *id);
@@ -230,6 +286,11 @@ impl SessionBusClient for Bus<'_> {
             }
             None if self.script.disconnected => Ok(None),
             None => {
+                assert!(self.script.defer.is_none(), "missed a deferred call");
+                assert!(
+                    self.script.expected_arms.is_empty(),
+                    "missed an input registration"
+                );
                 assert!(self.script.readings.is_empty(), "missed a refresh");
                 self.stop.store(true, Ordering::SeqCst);
                 Ok(None)
@@ -754,6 +815,144 @@ pub(crate) fn through_lock_grace(
         || clock.get(),
         None,
         publish,
+    );
+}
+
+#[test]
+fn expired_idle_read_cannot_starve_disconnect_loss_or_reconnect() {
+    let source = GnomeSource::new(true, true);
+    source.push_activity().unwrap().set_idle_interval(INTERVAL);
+    let pull = source.pull_activity().unwrap();
+    let (request, done) = PullRequest::new(Arc::default());
+    let mut request = Some(request);
+    let mut first = script(
+        &[true],
+        [
+            Step::Quiet,
+            Step::Disconnect,
+            provider(SAVER, "WakeUpScreen"),
+        ],
+    );
+    first.defer = Some("GetIdletime");
+    let mut scripts = [first, script(&[false], [Step::Quiet])].into_iter();
+    let stop = AtomicBool::new(false);
+    let clock = Cell::new(Instant::now());
+    let mut events = Vec::new();
+    let mut gate = inhibition_gate(&source);
+    source.run_with(
+        &stop,
+        || {
+            Ok(Bus {
+                script: scripts.next().unwrap(),
+                clock: &clock,
+                stop: &stop,
+                next_watch: 0,
+                activity: true,
+                matches: vec![],
+            })
+        },
+        |_| assert_eq!(done.try_recv(), Ok(PullOutcome::Failed)),
+        || clock.get(),
+        None,
+        |update| {
+            gate.apply(&update);
+            match update.inhibition {
+                Some(Inhibited) => pull.query(request.take().unwrap()),
+                Some(Unavailable(_)) => {
+                    assert!(matches!(
+                        update.activity,
+                        Some(ActivityObservation::Unavailable(_))
+                    ));
+                    assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
+                    assert_eq!(
+                        events.last().and_then(|u: &AdapterUpdate| u.wake),
+                        Some(WakeEvent::WakeRequested)
+                    );
+                }
+                _ => {}
+            }
+            events.push(update);
+        },
+    );
+    assert!(matches!(
+        statuses(&events).as_slice(),
+        [Inhibited, Unavailable(_), Clear]
+    ));
+    assert_eq!(
+        gate.maintained().contributions[0]
+            .diagnostics
+            .last_release_at,
+        None
+    );
+}
+
+#[test]
+fn expired_retired_registration_cannot_starve_disconnect() {
+    let mut first = script(
+        &[true],
+        [
+            Step::Quiet,
+            owner(GNOME_IDLE_MONITOR_NAME, MUTTER, ""),
+            Step::Disconnect,
+            provider(SAVER, "WakeUpScreen"),
+        ],
+    );
+    first.defer = Some("AddIdleWatch");
+    let history = run(true, [first, script(&[false], [Step::Quiet])]);
+    assert!(matches!(
+        statuses(&history.events).as_slice(),
+        [Inhibited, Unavailable(_), Clear]
+    ));
+    assert_eq!(wakes(&history.events), [WakeEvent::WakeRequested]);
+}
+
+#[test]
+fn input_deadline_reached_during_manager_lookup_arms_before_waiting() {
+    let start = Instant::now();
+    let clock = Cell::new(start);
+    let stop = AtomicBool::new(false);
+    let source = GnomeSource::new(true, true);
+    let push = source.push_activity().unwrap();
+    push.set_idle_interval(INTERVAL);
+    push.watch_next_input(start + Duration::from_secs(1));
+    // The first input consumes the one-shot at +40 ms. SessionManager
+    // acquires its name at +990 ms and lookup returns at +1000 ms.
+    let mut steps = vec![Step::Quiet, Step::Quiet, Step::Quiet, input(MUTTER, 1)];
+    steps.extend((0..94).map(|_| Step::Quiet));
+    steps.extend([owner(MANAGER, "", SESSION), Step::NextInput(2)]);
+    let mut bus = script(&[], steps);
+    bus.lookup_delay = Duration::from_millis(10);
+    bus.defer = Some("IsInhibited");
+    bus.expected_arms = [start, start + Duration::from_secs(1)].into();
+    let mut bus = Some(bus);
+    let mut inputs = Vec::new();
+    source.run_with(
+        &stop,
+        || {
+            Ok(Bus {
+                script: bus.take().unwrap(),
+                clock: &clock,
+                stop: &stop,
+                next_watch: 0,
+                activity: true,
+                matches: vec![],
+            })
+        },
+        |_| panic!("unexpected retry"),
+        || clock.get(),
+        None,
+        |update| {
+            if update.wake == Some(WakeEvent::IndependentInput) {
+                inputs.push(update.observed_at);
+            }
+        },
+    );
+    assert_eq!(
+        inputs,
+        [
+            start + Duration::from_millis(40),
+            start + Duration::from_micros(1_000_500)
+        ]
     );
 }
 
