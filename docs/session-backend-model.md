@@ -511,8 +511,10 @@ Notes:
   readings as they arrive. During Mutter recovery, the worker continues to
   reconcile inhibition while it waits for the replacement watch.
 - The worker tracks ScreenSaver ownership for the life of the connection.
-  It applies owner changes in bus order, so a Mutter retry cannot authorize
-  an earlier wake from a sender that had already lost the ScreenSaver name.
+  At the first lookup, the first queued ScreenSaver ownership change identifies
+  the previous owner for earlier wakes. Without a queued change, the lookup
+  supplies that owner. The worker then applies changes in bus order, including
+  across Mutter retries.
 - After owner validation, the worker drains the messages already in the
   D-Bus queue without waiting for more traffic. An inhibitor change during
   the read or in that queue triggers a fresh query before publication.

@@ -12,7 +12,7 @@ use crate::session::activity::{ActivityObservation, PushActivity, WakeEvent};
 use crate::session::SessionEvent;
 use crate::session_bus::{
     new_session_bus_client, parse_name_owner_changed_signal, BusEvent, BusSignal, BusSignalMatch,
-    SessionBusClient, SessionBusError, DBUS_SERVICE_NAME,
+    PendingCall, SessionBusClient, SessionBusError, DBUS_SERVICE_NAME,
 };
 use crate::sources::desktop::{
     wait_for_retry, AdapterUpdate, SourceAdapter, SourceId, UpdateSender,
@@ -285,6 +285,48 @@ impl Connection {
         }
     }
 
+    // GetNameOwner gives the owner at lookup time. If the bus already queued
+    // transfers, the first one's old owner identifies the sender to trust at
+    // the front of the queue. Preserve intervening replies and signals for
+    // normal dispatch, including their observation times. Never wait for traffic.
+    fn queued_at_lookup(
+        bus: &mut impl SessionBusClient,
+        mut pending: [Option<PendingCall>; 2],
+        now: &impl Fn() -> Instant,
+        screen_saver: &mut TrustedScreenSaverSignals,
+    ) -> Result<Vec<(Instant, Option<BusEvent>)>, SessionBusError> {
+        let mut queued = Vec::new();
+        loop {
+            let event = bus.next_event(Duration::ZERO, &pending)?;
+            let at = now();
+            let done = match &event {
+                Some(BusEvent::Signal(signal)) => {
+                    if let Some(change) = TrustedScreenSaverSignals::owner_change(signal) {
+                        screen_saver.owner = change.old_owner;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Some(BusEvent::Reply(call, _)) => {
+                    // A reply (including a timeout) completes the request now,
+                    // even though the dispatcher will apply it during replay.
+                    for slot in &mut pending {
+                        if slot.as_ref() == Some(call) {
+                            *slot = None;
+                        }
+                    }
+                    false
+                }
+                None => true,
+            };
+            queued.push((at, event));
+            if done {
+                return Ok(queued);
+            }
+        }
+    }
+
     fn watch(
         &mut self,
         bus: &mut impl SessionBusClient,
@@ -293,7 +335,9 @@ impl Connection {
         observe: &mut impl FnMut(Instant, Observation),
     ) -> Result<(), SessionBusError> {
         bus.add_signal_match(OWNER_CHANGES)?;
+        let mut queued = std::vec::IntoIter::default();
         while !stop.load(Ordering::Acquire) {
+            let awaiting_owner = self.screen_saver.is_none();
             if bus.is_connected() {
                 self.start_due(bus, now, observe);
             }
@@ -310,6 +354,9 @@ impl Connection {
                 .and_then(Activity::pending_call);
             let manager = self.manager.service.as_ref().filter(|_| connected);
             let read = manager.and_then(SessionManager::pending_call);
+            if let (true, Some(screen_saver)) = (awaiting_owner, &mut self.screen_saver) {
+                queued = Self::queued_at_lookup(bus, [watch, read], now, screen_saver)?.into_iter();
+            }
             // After owner validation, consume the existing queue without
             // waiting for new traffic from any of the services.
             let timeout = if !connected || manager.is_some_and(SessionManager::draining) {
@@ -317,14 +364,16 @@ impl Connection {
             } else {
                 GNOME_BUS_PROCESS_INTERVAL
             };
-            let event = match bus.next_event(timeout, &[watch, read]) {
-                Err(_) if connected && !bus.is_connected() => continue,
-                result => result?,
+            let (at, event) = match queued.next() {
+                Some(queued) => queued,
+                None => match bus.next_event(timeout, &[watch, read]) {
+                    Err(_) if connected && !bus.is_connected() => continue,
+                    result => (now(), result?),
+                },
             };
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            let at = now();
             match event {
                 Some(BusEvent::Signal(signal)) => self.dispatch(bus, &signal, at, observe),
                 Some(BusEvent::Reply(call, result)) if Some(call) == watch => {

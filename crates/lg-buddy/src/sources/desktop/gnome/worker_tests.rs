@@ -293,6 +293,25 @@ fn wakes(events: &[AdapterUpdate]) -> Vec<WakeEvent> {
 }
 
 #[test]
+fn initial_screen_saver_lookup_preserves_the_intermediate_owners_wake() {
+    let history = run(
+        true,
+        [script(
+            &[true],
+            [
+                owner(GNOME_SCREEN_SAVER_NAME, ":1.31", ":1.32"),
+                provider(":1.32", "WakeUpScreen"),
+                provider(SAVER, "ActiveChanged"),
+                owner(GNOME_SCREEN_SAVER_NAME, ":1.32", SAVER),
+                Step::Quiet,
+            ],
+        )],
+    );
+    assert_eq!(wakes(&history.events), [WakeEvent::WakeRequested]);
+    assert_eq!(statuses(&history.events), [Inhibited]);
+}
+
+#[test]
 fn refresh_rechecks_a_dirty_snapshot_and_routes_queued_input_and_provider_signals() {
     use Step::Quiet;
     let History {
@@ -658,14 +677,7 @@ impl PrivateSession {
     }
 
     fn wake_screen(&self) {
-        self.send(
-            Message::new_signal(
-                GNOME_SCREEN_SAVER_PATH,
-                GNOME_SCREEN_SAVER_INTERFACE,
-                "WakeUpScreen",
-            )
-            .unwrap(),
-        );
+        self.send(screen_saver_signal("WakeUpScreen"));
     }
 
     fn inhibitor_change(&self, member: &str) {
@@ -698,6 +710,15 @@ fn with_private_session(start: Instant, test: impl FnOnce(&mut PrivateSession)) 
     });
 }
 
+fn screen_saver_signal(member: &str) -> Message {
+    Message::new_signal(
+        GNOME_SCREEN_SAVER_PATH,
+        GNOME_SCREEN_SAVER_INTERFACE,
+        member,
+    )
+    .unwrap()
+}
+
 fn private_bus() -> (PrivateDbusDaemon, Connection) {
     let daemon = PrivateDbusDaemon::start().unwrap();
     let service = Connection::new_address(daemon.address()).unwrap();
@@ -713,6 +734,14 @@ fn private_bus() -> (PrivateDbusDaemon, Connection) {
 }
 
 fn with_private_bus(start: Instant, test: impl FnOnce(&mut PrivateSession)) {
+    with_prepared_bus(start, |_| {}, test);
+}
+
+fn with_prepared_bus(
+    start: Instant,
+    prepare: impl FnOnce(&PrivateSession),
+    test: impl FnOnce(&mut PrivateSession),
+) {
     let (daemon, service) = private_bus();
     let address = Cell::new(daemon.address().to_owned());
     let (reconnect, retries) = mpsc::channel();
@@ -730,6 +759,7 @@ fn with_private_bus(start: Instant, test: impl FnOnce(&mut PrivateSession)) {
             updates,
             clock_ms: clock_ms.clone(),
         };
+        prepare(&session);
         scope.spawn(move || {
             source.run_with(
                 &AtomicBool::new(false),
@@ -757,6 +787,68 @@ fn with_private_bus(start: Instant, test: impl FnOnce(&mut PrivateSession)) {
         });
         test(&mut session);
     });
+}
+
+#[test]
+fn initial_screen_saver_lookup_validates_wakes_before_and_between_queued_transfers() {
+    let (resume, wait) = mpsc::channel();
+    with_prepared_bus(
+        Instant::now(),
+        |session| {
+            // Hold the worker after subscription but before its first owner lookup.
+            session
+                .service
+                .release_name(GNOME_IDLE_MONITOR_NAME)
+                .unwrap();
+            session.pause.send(wait).unwrap();
+        },
+        |session| {
+            assert!(matches!(
+                session.receive().activity,
+                Some(ActivityObservation::Unavailable(_))
+            ));
+            let middle = Connection::new_address(session.daemon.address()).unwrap();
+            let last = Connection::new_address(session.daemon.address()).unwrap();
+            for successor in [&middle, &last] {
+                successor
+                    .request_name(GNOME_SCREEN_SAVER_NAME, false, false, false)
+                    .unwrap();
+            }
+            // The Mutter acquisition triggers the first lookup. The daemon will
+            // already report the last owner when the worker dispatches it.
+            session
+                .service
+                .request_name(GNOME_IDLE_MONITOR_NAME, false, false, true)
+                .unwrap();
+            session.wake_screen();
+            // The future owner cannot activate the provider yet. Its round
+            // trip puts the signal before the first transfer on the daemon.
+            last.channel()
+                .send(screen_saver_signal("ActiveChanged").append1(false))
+                .unwrap();
+            last.request_name("org.example.Barrier", false, false, true)
+                .unwrap();
+            session
+                .service
+                .release_name(GNOME_SCREEN_SAVER_NAME)
+                .unwrap();
+            middle
+                .channel()
+                .send(screen_saver_signal("WakeUpScreen"))
+                .unwrap();
+            middle.release_name(GNOME_SCREEN_SAVER_NAME).unwrap();
+            resume.send(()).unwrap();
+
+            let initial = session.next_call("IsInhibited");
+            let watch = session.next_call("AddUserActiveWatch");
+            session.send(watch.method_return().append1(7u32));
+            session.send(initial.method_return().append1(true));
+            assert_eq!(session.receive().wake, Some(WakeEvent::WakeRequested));
+            assert_eq!(session.receive().wake, Some(WakeEvent::WakeRequested));
+            assert_eq!(session.receive().activity, Some(ready()));
+            assert_eq!(session.receive().inhibition, Some(Inhibited));
+        },
+    );
 }
 
 #[test]

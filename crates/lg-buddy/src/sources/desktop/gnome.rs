@@ -226,18 +226,18 @@ impl TrustedScreenSaverSignals {
         Self { owner }
     }
 
+    fn owner_change(signal: &BusSignal) -> Option<crate::session_bus::NameOwnerChanged> {
+        if !OWNER_CHANGES.matches(signal) {
+            return None;
+        }
+        parse_name_owner_changed_signal(signal)
+            .filter(|change| change.name == GNOME_SCREEN_SAVER_NAME)
+    }
+
     fn observe(&mut self, signal: &BusSignal) -> Option<SessionEvent> {
-        if signal.path == DBUS_OBJECT_PATH
-            && signal.interface == DBUS_INTERFACE
-            && signal.member == "NameOwnerChanged"
-        {
-            if signal.sender.as_deref() != Some(DBUS_SERVICE_NAME) {
-                return None;
-            }
-            if let Some(change) = parse_name_owner_changed_signal(signal) {
-                if change.name == GNOME_SCREEN_SAVER_NAME && change.old_owner == self.owner {
-                    self.owner = change.new_owner;
-                }
+        if let Some(change) = Self::owner_change(signal) {
+            if change.old_owner == self.owner {
+                self.owner = change.new_owner;
             }
             return None;
         }
