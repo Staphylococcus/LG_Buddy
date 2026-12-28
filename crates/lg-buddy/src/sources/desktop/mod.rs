@@ -61,6 +61,14 @@ pub trait UpdateSink: Send + Sync {
         request: &PullRequest,
         update: AdapterUpdate,
     ) -> Result<(), mpsc::SendError<AdapterUpdate>>;
+
+    /// A shared event loop must keep processing signals while the queue is
+    /// full. Return the commit decision, or Full to retry the same observation.
+    fn try_send_pull(
+        &self,
+        request: &PullRequest,
+        update: AdapterUpdate,
+    ) -> Result<bool, mpsc::TrySendError<AdapterUpdate>>;
 }
 
 impl UpdateSink for mpsc::Sender<AdapterUpdate> {
@@ -76,6 +84,16 @@ impl UpdateSink for mpsc::Sender<AdapterUpdate> {
         request
             .commit(update, |update| self.send(update))
             .map(|_| ())
+    }
+
+    fn try_send_pull(
+        &self,
+        request: &PullRequest,
+        update: AdapterUpdate,
+    ) -> Result<bool, mpsc::TrySendError<AdapterUpdate>> {
+        request
+            .commit(update, |update| self.send(update))
+            .map_err(|error| mpsc::TrySendError::Disconnected(error.0))
     }
 }
 

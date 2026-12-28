@@ -73,10 +73,9 @@ These are the semantic events the runtime should reason about.
 
 The [native runner](../crates/lg-buddy/src/session/runner/native.rs) uses
 the [source contracts](https://github.com/Staphylococcus/LG_Buddy/issues/372)
-for activity and inhibition. The table shows the target capabilities. At
-[#377](https://github.com/Staphylococcus/LG_Buddy/issues/377) one GNOME
-worker handles Mutter, ScreenSaver and SessionManager. GNOME still uses
-push activity watches only.
+for activity and inhibition. One GNOME worker handles Mutter, ScreenSaver
+and SessionManager. It supplements push observations with idle measurements
+when the engine requests them.
 
 The runner constructs one `SourceAdapter` per source, takes the selected
 capability handles and hands the source to one worker. `run` consumes the
@@ -487,12 +486,19 @@ Current mapping:
 | `org.gnome.ScreenSaver.ActiveChanged (true,)` | Idle observation that cannot bypass LG Buddy's timeout | Implemented |
 | `org.gnome.ScreenSaver.ActiveChanged (false,)` | `Active` | Implemented |
 | `org.gnome.ScreenSaver.WakeUpScreen` | `WakeRequested` | Implemented |
-| Mutter `WatchFired` for the current `AddUserActiveWatch` | `UserActivity` | Implemented |
+| Mutter `WatchFired` for the current `AddUserActiveWatch` | `Active` and independent input | Implemented |
+| Mutter `WatchFired` for the persistent `AddIdleWatch` | `LastActiveAt` from receipt time minus the requested interval | Implemented |
+| Mutter `GetIdletime` on request | `LastActiveAt` from reply time minus the idle duration | Implemented |
 
 Notes:
 
 - GNOME activity requires GNOME Shell, `org.gnome.ScreenSaver`, and `org.gnome.Mutter.IdleMonitor`.
 - One GNOME worker collects observations on a single session bus connection.
+  The source exposes activity and inhibition handles across reconnects.
+  The worker routes events, coordinates release and publishes updates.
+  Its activity component decides when to request a watch or measurement.
+  Mutter owns watch IDs and idle reads, ScreenSaver validates provider wakes,
+  and SessionManager validates inhibition snapshots.
   At startup and reconnect, each capability reports its own readiness or
   failure as soon as the worker observes it. Neither waits for the other.
 - The worker records watch status and validated SessionManager readings with
@@ -500,10 +506,12 @@ Notes:
   that state. Each update carries only the fields for that observation.
   Input and provider wakes belong to one event. Later readings never replay them.
 - The worker ignores signals with unsupported bodies and continues processing
-  pending calls. On disconnect, it processes queued watch replies and signals
-  in order without starting new requests, then reports both capabilities
-  unavailable in one update. It retries with fresh subscriptions, owner
-  lookups and a new watch.
+  pending calls. On disconnect, it drains queued signals and the current
+  watch registration reply in order. It stops polling idle reads, inhibition
+  queries and cleanup replies, then reports both capabilities unavailable
+  in one update before completing outstanding pulls. A queued Mutter owner
+  loss invalidates its watch IDs and pending registration even during this drain.
+  The worker retries with fresh subscriptions, owner lookups and new watches.
 - A service failure affects only its own capability. GNOME activity works
   without SessionManager. With explicit Wayland activity, the GNOME worker
   subscribes only to inhibition and owner changes.
@@ -522,9 +530,41 @@ Notes:
   the read or in that queue triggers a fresh query before publication.
   Owner replacement drops the old contribution before the worker reads the
   new owner, so recovery cannot imply a release.
-- The worker rearms Mutter's one-shot user-active watch after each valid
-  signal. Only the current owner and watch ID can report input. A counter
-  reset on inhibitor release supplies no input event.
+- The worker registers a persistent idle watch at the engine's interval
+  and a one-shot input watch. Both require nonzero IDs. The readiness
+  probe uses the default interval and removes every watch it acquired.
+  If Mutter gives up its bus name while the connection stays open, the worker
+  asks the original unique owner to remove live watches before retrying.
+  A local timeout ends the wait for registration. The worker keeps the
+  request serial for cleanup until the owner replies or its connection
+  closes. A late reply triggers removal of the returned watch on the original
+  owner without delaying replacement watches.
+- The first input consumes the one-shot watch. During ordinary activity the
+  worker waits for idle before rearming. It makes no periodic idle reads.
+  Only the current owner and watch ID can report input. Registration,
+  measurements and inhibitor release never emit a wake.
+- For an independent input request the worker reuses a live watch or arms
+  one at the requested threshold, even while the runner waits for the TV.
+  It rechecks the deadline before waiting for bus traffic so a service lookup
+  that reaches the threshold adds no extra wait.
+  Earlier input retains its receipt time and leaves the request pending.
+- Confirmed inhibition switches activity to `PushWithPull`. Losing
+  SessionManager leaves the activity mode intact. The engine decides whether
+  and when to query. Each query first ensures the input watch covers the
+  measurement. The first failed measurement retains the reading. A second
+  consecutive failure sets it to `Unknown` without disabling input or
+  inhibition. A successful reading resets the failure count.
+- The worker reconciles observed inhibitor changes before accepting an idle
+  reply. New input, cancellation or confirmed release supersedes the pending
+  measurement. On release the worker preserves the current reading, publishes
+  `Push` and `Clear` together and ensures an input watch is live. Mutter's
+  counter reset alone supplies no input event.
+- When the runner's ordinary queue fills, the worker keeps the idle reply
+  and its receipt time while it processes other D-Bus events. Unrelated
+  signals never extend the retry deadline. The worker drains queued events
+  before retrying publication without another idle read. It updates the stored
+  reading only when the queue accepts the sample, so cancellation cannot
+  leak it into a later release.
 - LG Buddy owns the configured timeout value for this backend.
 - LG Buddy owns one inactivity deadline. Desktop, auxiliary, active, and wake
   activity reports reset it; expiry after `screen_idle_timeout` triggers blanking.
@@ -664,12 +704,12 @@ The code split is:
     events; one-shot commands use the same assembly with a finite lifetime
 - `crates/lg-buddy/src/session/gamepad/`
   - desktop-independent auxiliary input discovery and activity observations
-- `crates/lg-buddy/src/sources/desktop/gnome.rs`
-  - Mutter activity watches and ScreenSaver signal validation and mapping
-- `crates/lg-buddy/src/sources/desktop/gnome/worker.rs`
-  - shared bus lifecycle, signal dispatch, reconciliation and publication
-- `crates/lg-buddy/src/sources/desktop/gnome/inhibition.rs`
-  - SessionManager subscriptions, owner checks and inhibition snapshots
+- `crates/lg-buddy/src/sources/desktop/gnome/`
+  - `source.rs` exposes the capabilities and runs the reconnect loop
+  - `worker.rs` routes events and coordinates publication across capabilities
+  - `activity.rs` coordinates watch requests and pull completion
+  - `mutter.rs`, `screen_saver.rs` and `inhibition.rs` handle their respective protocols
+  - `state.rs` reconciles observations without bus I/O
 - `crates/lg-buddy/src/sources/desktop/wayland.rs`
   - native Wayland registry, seat, idle-notification, and activity mapping
 - `crates/lg-buddy/src/sources/linux/dpms.rs`

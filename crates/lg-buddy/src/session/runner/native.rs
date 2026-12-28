@@ -129,23 +129,25 @@ impl RunnerSender {
         rx
     }
 
-    fn lock_queue(&self, desktop_push: bool) -> MutexGuard<'_, Option<VecDeque<RunnerMessage>>> {
+    fn full(&self, queue: &VecDeque<RunnerMessage>) -> bool {
+        let full = queue.len() >= QUEUE_SIZE;
+        #[cfg(test)]
+        if full {
+            if let Some(waiting) = self.0.waiting_for_space.get() {
+                let _ = waiting.send(());
+            }
+        }
+        full
+    }
+
+    fn lock_queue(&self, allow_full: bool) -> MutexGuard<'_, Option<VecDeque<RunnerMessage>>> {
         let mut state = self.0.messages.lock().expect("runner queue");
-        if !desktop_push {
+        if !allow_full {
             state = self
                 .0
                 .space
                 .wait_while(state, |queue| {
-                    let full = queue
-                        .as_ref()
-                        .is_some_and(|messages| messages.len() >= QUEUE_SIZE);
-                    #[cfg(test)]
-                    if full {
-                        if let Some(waiting) = self.0.waiting_for_space.get() {
-                            let _ = waiting.send(());
-                        }
-                    }
-                    full
+                    queue.as_ref().is_some_and(|messages| self.full(messages))
                 })
                 .expect("runner queue");
         }
@@ -234,16 +236,44 @@ impl UpdateSink for RunnerSender {
         let Some(queue) = state.as_mut() else {
             return Err(mpsc::SendError(update));
         };
-        if request.commit(update, |update| {
+        self.insert_pull(queue, request, update).map(|_| ())
+    }
+
+    fn try_send_pull(
+        &self,
+        request: &PullRequest,
+        update: AdapterUpdate,
+    ) -> Result<bool, mpsc::TrySendError<AdapterUpdate>> {
+        let mut state = self.lock_queue(true);
+        let Some(queue) = state.as_mut() else {
+            return Err(mpsc::TrySendError::Disconnected(update));
+        };
+        if self.full(queue) {
+            return Err(mpsc::TrySendError::Full(update));
+        }
+        self.insert_pull(queue, request, update)
+            .map_err(|error| mpsc::TrySendError::Disconnected(error.0))
+    }
+}
+
+impl RunnerSender {
+    fn insert_pull(
+        &self,
+        queue: &mut VecDeque<RunnerMessage>,
+        request: &PullRequest,
+        update: AdapterUpdate,
+    ) -> Result<bool, mpsc::SendError<AdapterUpdate>> {
+        let accepted = request.commit(update, |update| {
             queue.push_back(RunnerMessage::Update(update));
             Ok(())
-        })? {
+        })?;
+        if accepted {
             self.0.ready.notify_one();
         } else {
             // Cancellation left the slot free for another waiting producer.
             self.0.space.notify_one();
         }
-        Ok(())
+        Ok(accepted)
     }
 }
 

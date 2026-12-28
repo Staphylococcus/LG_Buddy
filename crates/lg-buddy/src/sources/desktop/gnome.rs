@@ -2,20 +2,29 @@ pub mod inhibition;
 pub(crate) mod probe;
 pub(crate) mod readiness;
 
+mod activity;
+mod mutter;
+mod screen_saver;
+use screen_saver::TrustedScreenSaverSignals;
+mod source;
 mod state;
 mod worker;
-pub(crate) use worker::GnomeSource;
+pub(crate) use source::GnomeSource;
 
 use std::fmt;
 use std::time::Duration;
 
-use crate::session::activity::WakeEvent;
 use crate::session::SessionEvent;
 use crate::session_bus::{
-    get_name_owner, parse_name_owner_changed_signal, BusCall, BusMethodCall, BusReply, BusSignal,
-    BusSignalMatch, BusValue, PendingCall, SessionBusClient, SessionBusError, DBUS_INTERFACE,
-    DBUS_OBJECT_PATH, DBUS_SERVICE_NAME,
+    get_name_owner, parse_name_owner_changed_signal, BusMethodCall, BusSignal, BusSignalMatch,
+    BusValue, SessionBusClient, SessionBusError, DBUS_INTERFACE, DBUS_OBJECT_PATH,
+    DBUS_SERVICE_NAME,
 };
+
+const RETRY: Duration = Duration::from_secs(2);
+fn reason(error: impl std::fmt::Display) -> String {
+    error.to_string().chars().take(512).collect()
+}
 
 const GNOME_BUS_PROCESS_INTERVAL: Duration = Duration::from_millis(50);
 const GNOME_MONITOR_TEST_TIMEOUT_SECS_ENV: &str = "LG_BUDDY_GNOME_MONITOR_TEST_TIMEOUT_SECS";
@@ -59,85 +68,6 @@ impl fmt::Display for GnomeSourceError {
 }
 
 impl std::error::Error for GnomeSourceError {}
-
-enum WatchState {
-    Registering(PendingCall),
-    Armed,
-    Rearming(PendingCall),
-    Inactive,
-}
-
-struct Activity {
-    watch: GnomeActivityWatch,
-    state: WatchState,
-}
-
-impl Activity {
-    fn connect(bus: &mut impl SessionBusClient) -> Result<Self, GnomeSourceError> {
-        let mut activity = Self {
-            watch: GnomeActivityWatch::resolve(bus)?,
-            state: WatchState::Inactive,
-        };
-        activity.arm(bus, WatchState::Registering)?;
-        Ok(activity)
-    }
-
-    fn arm(
-        &mut self,
-        bus: &mut dyn SessionBusClient,
-        pending: fn(PendingCall) -> WatchState,
-    ) -> Result<(), GnomeSourceError> {
-        match bus
-            .start_call(self.watch.request())
-            .map_err(GnomeActivityWatch::error)?
-        {
-            BusCall::Ready(reply) => self.accept(Ok(reply))?,
-            BusCall::Pending(call) => self.state = pending(call),
-        }
-        Ok(())
-    }
-
-    fn pending_call(&self) -> Option<PendingCall> {
-        match self.state {
-            WatchState::Registering(call) | WatchState::Rearming(call) => Some(call),
-            _ => None,
-        }
-    }
-
-    fn registering(&self) -> bool {
-        matches!(self.state, WatchState::Registering(_))
-    }
-
-    fn accept(&mut self, reply: Result<BusReply, SessionBusError>) -> Result<(), GnomeSourceError> {
-        self.state = WatchState::Inactive;
-        self.watch
-            .accept(reply.map_err(GnomeActivityWatch::error)?)?;
-        self.state = WatchState::Armed;
-        Ok(())
-    }
-
-    fn observe(
-        &mut self,
-        bus: &mut dyn SessionBusClient,
-        signal: &BusSignal,
-        mut publish: impl FnMut(WakeEvent),
-    ) -> Result<(), GnomeSourceError> {
-        if self.watch.owner_changed(signal) {
-            self.state = WatchState::Inactive;
-            return Err(GnomeSourceError::Failed(
-                "Mutter IdleMonitor owner changed while watching user activity".to_string(),
-            ));
-        }
-        if matches!(self.state, WatchState::Armed) && self.watch.fired(signal) {
-            self.state = WatchState::Inactive;
-            publish(WakeEvent::IndependentInput);
-            if bus.is_connected() {
-                self.arm(bus, WatchState::Rearming)?;
-            }
-        }
-        Ok(())
-    }
-}
 
 pub fn map_screen_saver_signal(signal: &BusSignal) -> Option<SessionEvent> {
     if signal.path != GNOME_SCREEN_SAVER_PATH || signal.interface != GNOME_SCREEN_SAVER_INTERFACE {
@@ -216,96 +146,16 @@ fn subscribe_to_gnome_signals(bus: &mut impl SessionBusClient) -> Result<(), Ses
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TrustedScreenSaverSignals {
-    owner: Option<String>,
-}
+// Keep successful matches if the next subscription or service lookup fails.
+struct Subscriptions(std::array::IntoIter<BusSignalMatch<'static>, 2>);
 
-impl TrustedScreenSaverSignals {
-    fn new(owner: Option<String>) -> Self {
-        Self { owner }
-    }
-
-    fn owner_change(signal: &BusSignal) -> Option<crate::session_bus::NameOwnerChanged> {
-        if !OWNER_CHANGES.matches(signal) {
-            return None;
+impl Subscriptions {
+    fn install(&mut self, bus: &mut impl SessionBusClient) -> Result<(), SessionBusError> {
+        while let Some(rule) = self.0.as_slice().first() {
+            bus.add_signal_match(*rule)?;
+            self.0.next();
         }
-        parse_name_owner_changed_signal(signal)
-            .filter(|change| change.name == GNOME_SCREEN_SAVER_NAME)
-    }
-
-    fn observe(&mut self, signal: &BusSignal) -> Option<SessionEvent> {
-        if let Some(change) = Self::owner_change(signal) {
-            if change.old_owner == self.owner {
-                self.owner = change.new_owner;
-            }
-            return None;
-        }
-
-        if self.owner.is_none() || signal.sender.as_deref() != self.owner.as_deref() {
-            return None;
-        }
-
-        map_screen_saver_signal(signal)
-    }
-}
-
-/// Mutter resets GetIdletime when inhibition ends, without firing user-active
-/// watches. Use those watches to distinguish input from the counter reset.
-struct GnomeActivityWatch {
-    owner: String,
-    id: u32,
-}
-
-impl GnomeActivityWatch {
-    fn resolve(bus: &mut impl SessionBusClient) -> Result<Self, GnomeSourceError> {
-        let owner = get_name_owner(bus, GNOME_IDLE_MONITOR_NAME).map_err(|err| {
-            GnomeSourceError::Failed(format!("failed to resolve Mutter IdleMonitor owner: {err}"))
-        })?;
-        Ok(Self { owner, id: 0 })
-    }
-
-    // The standalone readiness check owns a separate, synchronous client.
-    fn connect(bus: &mut impl SessionBusClient) -> Result<Self, GnomeSourceError> {
-        let mut watch = Self::resolve(bus)?;
-        let reply = bus.call_method(watch.request()).map_err(Self::error)?;
-        watch.accept(reply)?;
-        Ok(watch)
-    }
-
-    fn request(&self) -> BusMethodCall<'_> {
-        BusMethodCall::new(
-            &self.owner,
-            GNOME_IDLE_MONITOR_PATH,
-            GNOME_IDLE_MONITOR_INTERFACE,
-            "AddUserActiveWatch",
-        )
-    }
-
-    fn accept(&mut self, reply: BusReply) -> Result<(), GnomeSourceError> {
-        self.id = reply.single_u32().map_err(Self::error)?;
         Ok(())
-    }
-
-    fn error(err: SessionBusError) -> GnomeSourceError {
-        GnomeSourceError::Failed(format!("failed to watch Mutter user activity: {err}"))
-    }
-
-    fn fired(&self, signal: &BusSignal) -> bool {
-        signal.sender.as_deref() == Some(self.owner.as_str())
-            && signal.path == GNOME_IDLE_MONITOR_PATH
-            && signal.interface == GNOME_IDLE_MONITOR_INTERFACE
-            && signal.member == "WatchFired"
-            && signal.body == [BusValue::U32(self.id)]
-    }
-
-    fn owner_changed(&self, signal: &BusSignal) -> bool {
-        signal.sender.as_deref() == Some(DBUS_SERVICE_NAME)
-            && parse_name_owner_changed_signal(signal).is_some_and(|change| {
-                change.name == GNOME_IDLE_MONITOR_NAME
-                    && change.old_owner.as_deref() == Some(self.owner.as_str())
-                    && change.new_owner.as_deref() != Some(self.owner.as_str())
-            })
     }
 }
 
@@ -321,18 +171,17 @@ pub(crate) fn monitor_test_timeout() -> Option<Duration> {
 mod tests {
     use super::{
         current_idle_monitor_idletime_ms, gnome_service_status_from_session_bus,
-        map_screen_saver_signal, monitor_test_timeout, resolve_screen_saver_owner,
-        screen_saver_owner_changed, subscribe_to_gnome_signals, Activity, GnomeActivityWatch,
+        map_screen_saver_signal, monitor_test_timeout,
+        mutter::{Firing, Watches},
+        resolve_screen_saver_owner, screen_saver_owner_changed, subscribe_to_gnome_signals,
         GnomeServiceStatus, GnomeSourceError, TrustedScreenSaverSignals,
         GNOME_MONITOR_TEST_TIMEOUT_SECS_ENV,
     };
-    use crate::session::activity::WakeEvent;
     use crate::session::SessionEvent;
     use crate::session_bus::{
         BusMethodCall, BusReply, BusSignal, BusSignalMatch, BusValue, SessionBusClient,
         SessionBusError, DBUS_INTERFACE, DBUS_OBJECT_PATH, DBUS_SERVICE_NAME,
     };
-    use std::collections::VecDeque;
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
@@ -344,11 +193,9 @@ mod tests {
         idletime_ms: Option<u64>,
         screen_saver_owner: Option<String>,
         idle_monitor_owner: Option<String>,
-        watch_ids: VecDeque<u32>,
         method_calls: Vec<(String, String, String, String)>,
         method_bodies: Vec<Vec<BusValue>>,
         signal_matches: Vec<[Option<String>; 4]>,
-        process_results: VecDeque<Result<Option<BusSignal>, SessionBusError>>,
         failed_names: Vec<String>,
     }
 
@@ -402,18 +249,6 @@ mod tests {
                     });
             }
 
-            if call.path == super::GNOME_IDLE_MONITOR_PATH
-                && call.interface == super::GNOME_IDLE_MONITOR_INTERFACE
-                && call.member == "AddUserActiveWatch"
-                && Some(call.destination) == self.idle_monitor_owner.as_deref()
-            {
-                assert!(call.body.is_empty());
-                return self
-                    .watch_ids
-                    .pop_front()
-                    .map(|id| BusReply::new(vec![BusValue::U32(id)]))
-                    .ok_or_else(|| SessionBusError::Transport("no queued watch id".to_string()));
-            }
             match (
                 call.destination,
                 call.path,
@@ -446,7 +281,7 @@ mod tests {
 
         fn process(&mut self, timeout: Duration) -> Result<Option<BusSignal>, SessionBusError> {
             let _ = timeout;
-            self.process_results.pop_front().unwrap_or(Ok(None))
+            Ok(None)
         }
     }
 
@@ -619,56 +454,46 @@ mod tests {
 
     #[test]
     fn activity_watch_requires_current_owner_id_and_signal_shape() {
-        let watch = GnomeActivityWatch {
-            owner: ":1.42".to_string(),
-            id: 7,
-        };
-        assert!(watch.fired(&watch_fired(7)));
-        assert!(!watch.fired(&watch_fired(8)));
-        assert!(!watch.fired(&watch_fired(7).with_sender(":1.99")));
-        assert!(!watch.fired(&watch_fired(7).with_body(vec![BusValue::U64(7)])));
-        let mut wrong_path = watch_fired(7);
-        wrong_path.path = "/untrusted".to_string();
-        assert!(!watch.fired(&wrong_path));
-    }
-
-    #[test]
-    fn activity_watch_rearms_after_input_without_polling_the_resettable_counter() {
         let mut bus = FakeSessionBus {
-            idle_monitor_owner: Some(":1.42".to_string()),
-            watch_ids: [7, 8, 9].into_iter().collect(),
-            idletime_ms: Some(0),
-            process_results: [
-                Ok(Some(watch_fired(7).with_sender(":1.99"))),
-                Ok(Some(watch_fired(7))),
-                Ok(Some(watch_fired(7))), // One-shot watch has already expired.
-                Ok(Some(watch_fired(8))),
-                Err(SessionBusError::Transport("stop test loop".to_string())),
-            ]
-            .into_iter()
-            .collect(),
-            ..FakeSessionBus::default()
+            idle_monitor_owner: Some(":1.42".into()),
+            ..Default::default()
         };
-        let mut activity = Activity {
-            state: super::WatchState::Armed,
-            watch: GnomeActivityWatch::connect(&mut bus).unwrap(),
-        };
-        let mut observations = Vec::new();
-        while let Ok(Some(signal)) = bus.process(Duration::ZERO) {
-            activity
-                .observe(&mut bus, &signal, |wake| observations.push(wake))
+        let mut watches = Watches::resolve(&mut bus, Duration::from_secs(10)).unwrap();
+        for id in [6, 7] {
+            watches
+                .accept(Ok(BusReply::new(vec![BusValue::U32(id)])))
                 .unwrap();
         }
-        assert_eq!(observations, [WakeEvent::IndependentInput; 2]);
-        assert_eq!(activity.watch.id, 9);
-        assert!(!bus
-            .method_calls
-            .iter()
-            .any(|(_, _, _, member)| member == "GetIdletime"));
+        let mut wrong_path = watch_fired(7);
+        wrong_path.path = "/untrusted".to_string();
+        for signal in [
+            wrong_path,
+            watch_fired(8),
+            watch_fired(7).with_sender(":1.99"),
+            watch_fired(7).with_body(vec![BusValue::U64(7)]),
+        ] {
+            assert!(watches.observe(&signal).unwrap().is_none());
+        }
+        assert!(matches!(
+            watches.observe(&watch_fired(7)),
+            Ok(Some(Firing::Input))
+        ));
+        assert!(watches.observe(&watch_fired(7)).unwrap().is_none());
+        for _ in 0..2 {
+            assert!(matches!(
+                watches.observe(&watch_fired(6)),
+                Ok(Some(Firing::Idle(_)))
+            ));
+        }
     }
 
     #[test]
     fn activity_watch_owner_loss_is_an_error_instead_of_silent_input_loss() {
+        let mut bus = FakeSessionBus {
+            idle_monitor_owner: Some(":1.42".into()),
+            ..Default::default()
+        };
+        let mut watches = Watches::resolve(&mut bus, Duration::from_secs(10)).unwrap();
         let change = BusSignal::new(DBUS_OBJECT_PATH, DBUS_INTERFACE, "NameOwnerChanged")
             .with_sender(DBUS_SERVICE_NAME)
             .with_body(vec![
@@ -676,40 +501,13 @@ mod tests {
                 BusValue::String(":1.42".to_string()),
                 BusValue::String(String::new()),
             ]);
-        let watch = GnomeActivityWatch {
-            owner: ":1.42".to_string(),
-            id: 7,
-        };
-        assert!(!watch.owner_changed(&change.clone().with_sender(":1.99")));
-        let mut activity = Activity {
-            state: super::WatchState::Armed,
-            watch,
-        };
-        let result = activity.observe(&mut FakeSessionBus::default(), &change, |_| {
-            panic!("owner loss is not activity")
-        });
+        assert!(watches
+            .observe(&change.clone().with_sender(":1.99"))
+            .unwrap()
+            .is_none());
         assert!(
-            matches!(result, Err(GnomeSourceError::Failed(message)) if message.contains("owner changed"))
+            matches!(watches.observe(&change), Err(GnomeSourceError::Failed(message)) if message.contains("owner changed"))
         );
-    }
-
-    #[test]
-    fn activity_watch_rearm_failure_is_an_error_instead_of_polling_for_input() {
-        let mut activity = Activity {
-            state: super::WatchState::Armed,
-            watch: GnomeActivityWatch {
-                owner: ":1.42".into(),
-                id: 7,
-            },
-        };
-        let mut observations = Vec::new();
-        let result = activity.observe(&mut FakeSessionBus::default(), &watch_fired(7), |wake| {
-            observations.push(wake)
-        });
-        assert!(
-            matches!(result, Err(GnomeSourceError::Failed(message)) if message.contains("failed to watch"))
-        );
-        assert_eq!(observations.len(), 1);
     }
 
     #[test]

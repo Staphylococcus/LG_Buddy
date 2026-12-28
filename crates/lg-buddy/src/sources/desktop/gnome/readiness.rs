@@ -1,12 +1,13 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::session_bus::{BusMethodCall, BusValue, SessionBusClient};
+use crate::session_bus::{BusMethodCall, SessionBusClient};
 
 use super::{
-    gnome_service_status_from_session_bus, resolve_screen_saver_owner, subscribe_to_gnome_signals,
-    GnomeActivityWatch, GNOME_IDLE_MONITOR_INTERFACE, GNOME_IDLE_MONITOR_PATH,
-    GNOME_SCREEN_SAVER_INTERFACE, GNOME_SCREEN_SAVER_PATH,
+    gnome_service_status_from_session_bus,
+    mutter::{Watches, DEFAULT_INTERVAL},
+    resolve_screen_saver_owner, subscribe_to_gnome_signals, GNOME_SCREEN_SAVER_INTERFACE,
+    GNOME_SCREEN_SAVER_PATH,
 };
 
 /// Fixed-stage errors for the GNOME readiness check. Every variant carries a
@@ -78,19 +79,23 @@ pub(crate) fn check_gnome_readiness_on(
     }
     subscriptions.map_err(|_| GnomeReadinessError::Subscriptions)?;
 
-    // Activity watch.
-    let watch = match GnomeActivityWatch::connect(&mut bus) {
-        Ok(watch) if watch.id > 0 => watch,
-        _ if stop.load(Ordering::SeqCst) => return Err(GnomeReadinessError::Cancelled),
-        _ => return Err(GnomeReadinessError::ActivityWatch),
+    let mut watches = match Watches::resolve(&mut bus, DEFAULT_INTERVAL) {
+        Ok(watches) => watches,
+        Err(_) if stop.load(Ordering::SeqCst) => return Err(GnomeReadinessError::Cancelled),
+        Err(_) => return Err(GnomeReadinessError::ActivityWatch),
     };
 
-    // A valid watch exists from here on: every outcome, including
-    // cancellation and read or owner-resolution failure, must attempt
-    // RemoveWatch before the owned client is dropped. The post-watch checks
-    // run in a local closure with no `?` escaping it, so the unconditional
-    // cleanup below cannot be skipped.
+    // Keep partial setup inside the cleanup boundary.
     let post_watch = (|| -> Result<(), GnomeReadinessError> {
+        while let Some(call) = watches.registration() {
+            if stop.load(Ordering::SeqCst) {
+                return Err(GnomeReadinessError::Cancelled);
+            }
+            let reply = bus.call_method(call);
+            watches
+                .accept(reply)
+                .map_err(|_| GnomeReadinessError::ActivityWatch)?;
+        }
         if stop.load(Ordering::SeqCst) {
             return Err(GnomeReadinessError::Cancelled);
         }
@@ -111,37 +116,19 @@ pub(crate) fn check_gnome_readiness_on(
         if stop.load(Ordering::SeqCst) {
             return Err(GnomeReadinessError::Cancelled);
         }
-        bus.call_method(BusMethodCall::new(
-            &watch.owner,
-            GNOME_IDLE_MONITOR_PATH,
-            GNOME_IDLE_MONITOR_INTERFACE,
-            "GetIdletime",
-        ))
-        .map_err(|_| GnomeReadinessError::IdleTime)?
-        .single_u64()
-        .map_err(|_| GnomeReadinessError::IdleTime)?;
+        bus.call_method(watches.idle_time())
+            .map_err(|_| GnomeReadinessError::IdleTime)?
+            .single_u64()
+            .map_err(|_| GnomeReadinessError::IdleTime)?;
         Ok(())
     })();
 
-    // Unconditional cleanup on the watch's own unique owner.
-    let cleanup = bus
-        .call_method(
-            BusMethodCall::new(
-                &watch.owner,
-                GNOME_IDLE_MONITOR_PATH,
-                GNOME_IDLE_MONITOR_INTERFACE,
-                "RemoveWatch",
-            )
-            .with_body(vec![BusValue::U32(watch.id)]),
-        )
-        .map_err(|_| GnomeReadinessError::Cleanup)
-        .and_then(|reply| {
-            if reply.body.is_empty() {
-                Ok(())
-            } else {
-                Err(GnomeReadinessError::Cleanup)
-            }
-        });
+    let mut cleanup = Ok(());
+    for remove in watches.removals() {
+        if !matches!(bus.call_method(remove),Ok(reply) if reply.body.is_empty()) {
+            cleanup = Err(GnomeReadinessError::Cleanup);
+        }
+    }
 
     // Cancellation observed at a checkpoint takes precedence over operation
     // and cleanup errors; a cleanup failure after a successful primary check
@@ -180,6 +167,7 @@ mod tests {
         screen_saver_owner: Option<String>,
         idle_monitor_owner: Option<String>,
         watch_id: u32,
+        input_reply: Option<Vec<BusValue>>,
         active: Option<bool>,
         active_reply: Option<Vec<BusValue>>,
         idletime_ms: Option<u64>,
@@ -289,9 +277,12 @@ mod tests {
             if Some(call.destination) == state.idle_monitor_owner.as_deref()
                 && call.path == GNOME_IDLE_MONITOR_PATH
                 && call.interface == GNOME_IDLE_MONITOR_INTERFACE
-                && call.member == "AddUserActiveWatch"
+                && call.member == "AddIdleWatch"
             {
-                assert!(call.body.is_empty());
+                assert_eq!(
+                    call.body,
+                    [BusValue::U64(crate::config::DEFAULT_IDLE_TIMEOUT * 1000)]
+                );
                 if state.fail_watch {
                     return Err(SessionBusError::Transport("watch failed".to_string()));
                 }
@@ -299,6 +290,20 @@ mod tests {
                     return Ok(BusReply::new(reply.clone()));
                 }
                 return Ok(BusReply::new(vec![BusValue::U32(state.watch_id)]));
+            }
+
+            if Some(call.destination) == state.idle_monitor_owner.as_deref()
+                && call.path == GNOME_IDLE_MONITOR_PATH
+                && call.interface == GNOME_IDLE_MONITOR_INTERFACE
+                && call.member == "AddUserActiveWatch"
+            {
+                assert!(call.body.is_empty());
+                return Ok(BusReply::new(
+                    state
+                        .input_reply
+                        .clone()
+                        .unwrap_or_else(|| vec![BusValue::U32(8)]),
+                ));
             }
 
             if Some(call.destination) == state.screen_saver_owner.as_deref()
@@ -391,6 +396,12 @@ mod tests {
                 ":1.42".to_string(),
                 GNOME_IDLE_MONITOR_PATH.to_string(),
                 GNOME_IDLE_MONITOR_INTERFACE.to_string(),
+                "AddIdleWatch".to_string(),
+            ),
+            (
+                ":1.42".to_string(),
+                GNOME_IDLE_MONITOR_PATH.to_string(),
+                GNOME_IDLE_MONITOR_INTERFACE.to_string(),
                 "AddUserActiveWatch".to_string(),
             ),
             (
@@ -417,17 +428,25 @@ mod tests {
                 GNOME_IDLE_MONITOR_INTERFACE.to_string(),
                 "RemoveWatch".to_string(),
             ),
+            (
+                ":1.42".to_string(),
+                GNOME_IDLE_MONITOR_PATH.to_string(),
+                GNOME_IDLE_MONITOR_INTERFACE.to_string(),
+                "RemoveWatch".to_string(),
+            ),
         ]
     }
 
     fn expected_bodies(watch_id: u32) -> Vec<Vec<BusValue>> {
         vec![
             vec![BusValue::String(GNOME_IDLE_MONITOR_NAME.to_string())],
+            vec![BusValue::U64(crate::config::DEFAULT_IDLE_TIMEOUT * 1000)],
             vec![],
             vec![BusValue::String(GNOME_SCREEN_SAVER_NAME.to_string())],
             vec![],
             vec![],
             vec![BusValue::U32(watch_id)],
+            vec![BusValue::U32(8)],
         ]
     }
 
@@ -541,7 +560,7 @@ mod tests {
                 .iter()
                 .filter(|call| call.3 == "RemoveWatch")
                 .count(),
-            1
+            2
         );
     }
 
@@ -566,7 +585,7 @@ mod tests {
                 .iter()
                 .filter(|call| call.3 == "RemoveWatch")
                 .count(),
-            1
+            2
         );
     }
 
@@ -585,7 +604,7 @@ mod tests {
                 .iter()
                 .filter(|call| call.3 == "RemoveWatch")
                 .count(),
-            1
+            2
         );
     }
 
@@ -604,7 +623,7 @@ mod tests {
                 .iter()
                 .filter(|call| call.3 == "RemoveWatch")
                 .count(),
-            1
+            2
         );
     }
 
@@ -731,12 +750,47 @@ mod tests {
             assert_eq!(calls.last().unwrap().3, "RemoveWatch");
             assert_eq!(
                 calls.iter().filter(|call| call.3 == "RemoveWatch").count(),
-                1
+                2
             );
             if screen_failure {
                 assert!(!calls.iter().any(|call| call.3 == "GetIdletime"));
             }
         }
+    }
+
+    #[test]
+    fn invalid_second_registration_removes_only_the_idle_watch() {
+        for reply in [BusValue::U32(0), BusValue::Bool(true)] {
+            let (bus, state, _) = ready_bus();
+            state.lock().unwrap().input_reply = Some(vec![reply]);
+            assert_eq!(
+                check_gnome_readiness_on(bus, &AtomicBool::new(false)),
+                Err(GnomeReadinessError::ActivityWatch)
+            );
+            let trace = state.lock().unwrap();
+            assert_eq!(trace.calls.len(), 4);
+            assert_eq!(trace.calls[3].3, "RemoveWatch");
+            assert_eq!(trace.bodies[3], [BusValue::U32(7)]);
+        }
+    }
+
+    #[test]
+    fn cancellation_after_both_registrations_removes_both_without_reading() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (bus, state, _) = ready_bus();
+        state.lock().unwrap().cancel_after_call = Some(3);
+        state.lock().unwrap().stop = Some(stop.clone());
+        assert_eq!(
+            check_gnome_readiness_on(bus, &stop),
+            Err(GnomeReadinessError::Cancelled)
+        );
+        let trace = state.lock().unwrap();
+        assert_eq!(trace.calls.len(), 5);
+        assert!(trace.calls[3..].iter().all(|c| c.3 == "RemoveWatch"));
+        assert_eq!(
+            trace.bodies[3..],
+            [vec![BusValue::U32(7)], vec![BusValue::U32(8)]]
+        );
     }
 
     #[test]
@@ -766,7 +820,7 @@ mod tests {
     fn cancellation_during_get_active_still_removes_the_valid_watch() {
         let stop = Arc::new(AtomicBool::new(false));
         let (bus, state, dropped) = ready_bus();
-        state.lock().unwrap().cancel_after_call = Some(4);
+        state.lock().unwrap().cancel_after_call = Some(5);
         state.lock().unwrap().stop = Some(stop.clone());
 
         assert_eq!(
@@ -778,7 +832,7 @@ mod tests {
         assert!(!calls.iter().any(|call| call.3 == "GetIdletime"));
         assert_eq!(
             calls.iter().filter(|call| call.3 == "RemoveWatch").count(),
-            1
+            2
         );
     }
 
@@ -786,7 +840,7 @@ mod tests {
     fn cancellation_during_cleanup_wins_over_successful_readiness() {
         let stop = Arc::new(AtomicBool::new(false));
         let (bus, state, dropped) = ready_bus();
-        state.lock().unwrap().cancel_after_call = Some(6);
+        state.lock().unwrap().cancel_after_call = Some(7);
         state.lock().unwrap().fail_remove_watch = true;
         state.lock().unwrap().stop = Some(stop.clone());
 
@@ -800,7 +854,7 @@ mod tests {
                 .iter()
                 .filter(|call| call.3 == "RemoveWatch")
                 .count(),
-            1
+            2
         );
     }
 

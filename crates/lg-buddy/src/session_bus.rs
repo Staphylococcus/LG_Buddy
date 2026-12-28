@@ -15,6 +15,8 @@ pub const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionBusError {
     Transport(String),
+    /// The local wait expired. The service can still return a reply.
+    ReplyTimeout(Duration),
     Timeout {
         name: String,
         timeout: Duration,
@@ -33,6 +35,9 @@ impl fmt::Display for SessionBusError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transport(message) => write!(f, "{message}"),
+            Self::ReplyTimeout(timeout) => {
+                write!(f, "timed out waiting for D-Bus reply after {timeout:?}")
+            }
             Self::Timeout { name, timeout } => {
                 write!(
                     f,
@@ -418,7 +423,25 @@ fn normalize_dbus_owner(owner: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingCall {
     serial: u32,
-    deadline: Instant,
+    deadline: Option<Instant>,
+}
+
+impl PendingCall {
+    #[cfg(test)]
+    pub(crate) fn scripted(serial: u32, deadline: Instant) -> Self {
+        Self {
+            serial,
+            deadline: Some(deadline),
+        }
+    }
+
+    /// Keep matching a late reply by serial without scheduling another timeout.
+    pub(crate) fn for_cleanup(self) -> Self {
+        Self {
+            deadline: None,
+            ..self
+        }
+    }
 }
 
 pub enum BusCall {
@@ -606,7 +629,7 @@ impl SessionBusClient for DbusSessionBusClient {
             .map_err(|_| SessionBusError::Transport(format!("could not send {member}")))?;
         Ok(BusCall::Pending(PendingCall {
             serial,
-            deadline: Instant::now() + self.method_call_timeout,
+            deadline: Some(Instant::now() + self.method_call_timeout),
         }))
     }
 
@@ -616,8 +639,12 @@ impl SessionBusClient for DbusSessionBusClient {
         pending: &[Option<PendingCall>],
     ) -> Result<Option<BusEvent>, SessionBusError> {
         let end = Instant::now() + timeout;
-        let first = pending.iter().flatten().min_by_key(|call| call.deadline);
-        let until = first.map_or(end, |call| end.min(call.deadline));
+        let first = pending
+            .iter()
+            .flatten()
+            .filter_map(|call| Some((call.deadline?, *call)))
+            .min_by_key(|(deadline, _)| *deadline);
+        let until = first.map_or(end, |(deadline, _)| end.min(deadline));
         loop {
             // The deadline bounds waiting for more data. Dispatch messages
             // already in libdbus before declaring a request unanswered.
@@ -631,12 +658,9 @@ impl SessionBusClient for DbusSessionBusClient {
                 message
             } else if let Some(queued) = self.connection.channel().pop_message() {
                 queued
-            } else if let Some(call) = first.filter(|call| call.deadline <= end) {
-                let error = SessionBusError::Transport(format!(
-                    "timed out waiting for D-Bus reply after {:?}",
-                    self.method_call_timeout
-                ));
-                return Ok(Some(BusEvent::Reply(*call, Err(error))));
+            } else if let Some((_, call)) = first.filter(|(deadline, _)| *deadline <= end) {
+                let error = SessionBusError::ReplyTimeout(self.method_call_timeout);
+                return Ok(Some(BusEvent::Reply(call, Err(error))));
             } else {
                 return Ok(None);
             };
@@ -1685,7 +1709,7 @@ mod tests {
         // A second round trip to the daemon queues its first reply in libdbus.
         // Set the deadlines only after the barrier, without sleeping.
         assert!(client.name_has_owner(DBUS_SERVICE_NAME).unwrap());
-        answered.deadline = Instant::now();
+        answered.deadline = Some(Instant::now());
         waiting.deadline = answered.deadline;
         let event = client
             .next_event(Duration::ZERO, &[Some(answered), Some(waiting)])
@@ -1694,7 +1718,13 @@ mod tests {
             matches!(event, Some(BusEvent::Reply(call, Ok(reply))) if call == answered && reply.single_string().unwrap() == DBUS_SERVICE_NAME)
         );
         let event = client.next_event(Duration::ZERO, &[Some(waiting)]).unwrap();
-        assert!(matches!(event, Some(BusEvent::Reply(call, Err(_))) if call == waiting));
+        assert!(
+            matches!(event, Some(BusEvent::Reply(call, Err(SessionBusError::ReplyTimeout(_)))) if call == waiting)
+        );
+        assert!(client
+            .next_event(Duration::ZERO, &[Some(waiting.for_cleanup())])
+            .unwrap()
+            .is_none());
     }
 
     #[test]

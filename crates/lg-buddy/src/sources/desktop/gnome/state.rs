@@ -5,6 +5,7 @@ use crate::session::activity::{ActivityObservation, ActivityState, ObservationMo
 use crate::sources::desktop::{AdapterUpdate, SourceId};
 use std::time::Instant;
 
+#[derive(Clone)]
 pub(super) enum ManagerReading {
     IsInhibited(bool),
     Absent,
@@ -12,16 +13,20 @@ pub(super) enum ManagerReading {
 }
 
 pub(super) enum Observation {
-    Watch(Result<(), String>),
+    Watch(Result<ActivityState, String>),
+    Input,
     SessionManager(ManagerReading),
     Wake(WakeEvent),
     Disconnected(String),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct GnomeState {
-    watch: Option<(Instant, Result<(), String>)>,
+    watch: Option<(Instant, Result<ActivityState, String>)>,
     manager: Option<(Instant, ManagerReading)>,
+    // Only a confirmed clear ends a previously observed inhibition.
+    needs_pull: bool,
+    measurement_failures: u8,
     // A wake belongs only to the current observation, even at equal timestamps.
     wake: Option<WakeEvent>,
 }
@@ -36,9 +41,13 @@ struct GnomeContributions {
 fn reconcile(state: &GnomeState) -> GnomeContributions {
     let activity = state.watch.as_ref().map(|(at, result)| {
         let reading = match result {
-            Ok(()) => ActivityObservation::Available {
-                state: ActivityState::Unknown,
-                mode: ObservationMode::Push,
+            Ok(reading) => ActivityObservation::Available {
+                state: *reading,
+                mode: if state.needs_pull {
+                    ObservationMode::PushWithPull
+                } else {
+                    ObservationMode::Push
+                },
             },
             Err(reason) => ActivityObservation::Unavailable(reason.clone()),
         };
@@ -61,13 +70,51 @@ fn reconcile(state: &GnomeState) -> GnomeContributions {
 }
 
 impl GnomeState {
+    pub(super) fn needs_pull(&self) -> bool {
+        self.needs_pull
+    }
+
+    pub(super) fn measurement(
+        &mut self,
+        at: Instant,
+        last: Option<Instant>,
+    ) -> Option<AdapterUpdate> {
+        let reading = match last {
+            Some(last) => ActivityState::LastActiveAt(last),
+            None => {
+                self.measurement_failures = self.measurement_failures.saturating_add(1);
+                if self.measurement_failures != 2 {
+                    return None;
+                }
+                ActivityState::Unknown
+            }
+        };
+        Some(self.observe(at, Observation::Watch(Ok(reading))))
+    }
+
     fn record(&mut self, at: Instant, observation: Observation) {
         self.wake = None;
         match observation {
-            Observation::Watch(result) => self.watch = Some((at, result)),
-            Observation::SessionManager(reading) => self.manager = Some((at, reading)),
+            Observation::Watch(result) => {
+                if !matches!(result, Ok(ActivityState::Unknown)) {
+                    self.measurement_failures = 0;
+                }
+                self.watch = Some((at, result));
+            }
+            Observation::Input => {
+                self.wake = Some(WakeEvent::IndependentInput);
+                self.watch = Some((at, Ok(ActivityState::Active)));
+                self.measurement_failures = 0;
+            }
+            Observation::SessionManager(reading) => {
+                if let ManagerReading::IsInhibited(inhibited) = reading {
+                    self.needs_pull = inhibited;
+                }
+                self.manager = Some((at, reading));
+            }
             Observation::Wake(event) => self.wake = Some(event),
             Observation::Disconnected(reason) => {
+                self.measurement_failures = 0;
                 self.watch = Some((at, Err(reason.clone())));
                 self.manager = Some((at, ManagerReading::Unavailable(reason)));
             }
@@ -78,9 +125,10 @@ impl GnomeState {
         // Select fields by observation, never by equality of clocks or values.
         // Two services can answer at the same instant, and even an unchanged
         // SessionManager result refreshes the age of the reading.
+        let previous = self.needs_pull;
         let watch = matches!(
             observation,
-            Observation::Watch(_) | Observation::Disconnected(_)
+            Observation::Watch(_) | Observation::Input | Observation::Disconnected(_)
         );
         let manager = matches!(
             observation,
@@ -89,7 +137,7 @@ impl GnomeState {
         self.record(at, observation);
         let current = reconcile(self);
         let mut update = AdapterUpdate::new(SourceId::Gnome, at);
-        if watch {
+        if watch || (previous != self.needs_pull && matches!(self.watch, Some((_, Ok(_))))) {
             update.activity = current.activity.map(|(_, reading)| reading);
         }
         if manager {
@@ -109,18 +157,26 @@ mod tests {
         let at = Instant::now();
         let mut watch_first = GnomeState::default();
         assert_eq!(reconcile(&watch_first), GnomeContributions::default());
-        let watch = || Observation::Watch(Ok(()));
+        let watch = || Observation::Watch(Ok(ActivityState::Unknown));
         let inhibited = || Observation::SessionManager(ManagerReading::IsInhibited(true));
         let ready = watch_first.observe(at, watch());
         assert!(ready.activity.is_some());
         assert_eq!(ready.inhibition, None);
         let report = watch_first.observe(at, inhibited());
-        assert_eq!(report.activity, None);
+        assert_eq!(
+            report.activity,
+            Some(ActivityObservation::Available {
+                state: ActivityState::Unknown,
+                mode: ObservationMode::PushWithPull
+            })
+        );
         assert_eq!(report.inhibition, Some(InhibitionStatus::Inhibited));
 
         let mut manager_first = GnomeState::default();
-        assert_eq!(manager_first.observe(at, inhibited()), report);
-        assert_eq!(manager_first.observe(at, watch()), ready);
+        let first = manager_first.observe(at, inhibited());
+        assert_eq!(first.activity, None);
+        assert_eq!(first.inhibition, report.inhibition);
+        assert_eq!(manager_first.observe(at, watch()).activity, report.activity);
         assert_eq!(reconcile(&watch_first), reconcile(&manager_first));
     }
 

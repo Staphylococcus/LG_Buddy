@@ -2,7 +2,7 @@
 //! The GNOME worker dispatches all signals, including those queued during a read.
 
 use super::super::{wait_for_retry, AdapterUpdate};
-use super::GnomeSource;
+use super::{reason, state::ManagerReading, GnomeSource, Subscriptions, RETRY};
 use crate::inhibition::{
     InhibitionEvaluation, InhibitionState, InhibitionStatus, PushInhibition, PushInhibitionAdapter,
 };
@@ -15,10 +15,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-pub(super) const SERVICE: &str = "org.gnome.SessionManager";
+const SERVICE: &str = "org.gnome.SessionManager";
 const PATH: &str = "/org/gnome/SessionManager";
 const IDLE_FLAG: u32 = 8;
-pub(super) const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct GnomeInhibition {
     state: Mutex<InhibitionState>,
@@ -39,6 +39,7 @@ impl PushInhibitionAdapter for GnomeInhibition {
             new_session_bus_client,
             wait_for_retry,
             Instant::now,
+            None,
             |update| self.apply(update),
         );
         self.state
@@ -77,7 +78,7 @@ impl GnomeInhibition {
     }
 }
 
-pub(super) fn subscriptions() -> [BusSignalMatch<'static>; 2] {
+fn subscriptions() -> [BusSignalMatch<'static>; 2] {
     ["InhibitorAdded", "InhibitorRemoved"].map(|member| BusSignalMatch {
         sender: None,
         path: Some(PATH),
@@ -86,9 +87,119 @@ pub(super) fn subscriptions() -> [BusSignalMatch<'static>; 2] {
     })
 }
 
-pub(super) struct SessionManager {
+/// Service discovery, retries and snapshot consistency stay local to
+/// SessionManager. Only a confirmed snapshot can change the activity mode.
+pub(super) struct Monitor {
+    subscriptions: Subscriptions,
+    session: Option<SessionManager>,
+    next: Option<Instant>,
+}
+
+impl Monitor {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            subscriptions: Subscriptions(subscriptions().into_iter()),
+            session: None,
+            next: Some(now),
+        }
+    }
+
+    fn failure(&mut self, at: Instant, status: ManagerReading) -> ManagerReading {
+        self.session = None;
+        self.next = Some(at + RETRY);
+        status
+    }
+
+    pub(super) fn start_due(
+        &mut self,
+        bus: &mut impl SessionBusClient,
+        now: &impl Fn() -> Instant,
+    ) -> Option<ManagerReading> {
+        if self.next.is_none_or(|due| now() < due)
+            || self.session.as_ref().is_some_and(|s| !s.idle())
+        {
+            return None;
+        }
+        self.next = None;
+        let result = self.refresh(bus, now);
+        result.err().map(|status| self.failure(now(), status))
+    }
+
+    fn refresh(
+        &mut self,
+        bus: &mut impl SessionBusClient,
+        now: &impl Fn() -> Instant,
+    ) -> Result<(), ManagerReading> {
+        let unavailable = |err| ManagerReading::Unavailable(reason(err));
+        self.subscriptions.install(bus).map_err(unavailable)?;
+        if self.session.is_none() {
+            self.session = SessionManager::connect(bus).map_err(unavailable)?;
+        }
+        self.session
+            .as_mut()
+            .ok_or(ManagerReading::Absent)?
+            .read(bus, now)
+            .map_err(unavailable)
+    }
+
+    pub(super) fn signal(&mut self, signal: &BusSignal, at: Instant) -> Option<ManagerReading> {
+        let mut loss = None;
+        if let Some(session) = &mut self.session {
+            match session.needs_refresh(signal) {
+                Ok(true) => self.next = Some(at),
+                Ok(false) => {}
+                Err(err) => loss = Some(self.failure(at, ManagerReading::Unavailable(reason(err)))),
+            }
+        }
+        // A replacement is both a loss and an acquisition.
+        if self.session.is_none()
+            && signal.sender.as_deref() == Some(DBUS_SERVICE_NAME)
+            && parse_name_owner_changed_signal(signal)
+                .is_some_and(|change| change.name == SERVICE && change.new_owner.is_some())
+        {
+            self.next = Some(at);
+        }
+        loss
+    }
+
+    pub(super) fn pending(&self) -> Option<PendingCall> {
+        self.session.as_ref()?.pending_call()
+    }
+
+    pub(super) fn reply(
+        &mut self,
+        bus: &mut impl SessionBusClient,
+        result: Result<BusReply, SessionBusError>,
+        at: Instant,
+    ) -> Option<ManagerReading> {
+        let session = self.session.as_mut()?;
+        result
+            .and_then(|reply| session.reply(bus, reply, at))
+            .err()
+            .map(|err| self.failure(at, ManagerReading::Unavailable(reason(err))))
+    }
+
+    pub(super) fn draining(&self) -> bool {
+        self.session.as_ref().is_some_and(SessionManager::draining)
+    }
+
+    pub(super) fn reconciling_change(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(SessionManager::reconciling_change)
+    }
+
+    pub(super) fn settle(&mut self, at: Instant) -> Option<Snapshot> {
+        let snapshot = self.session.as_mut()?.take_snapshot(self.next.is_some())?;
+        self.next = Some(at + RECONCILE_INTERVAL);
+        Some(snapshot)
+    }
+}
+
+struct SessionManager {
     owner: String,
     refresh: Refresh,
+    change_pending: bool,
 }
 
 enum Refresh {
@@ -105,43 +216,50 @@ pub(super) struct Snapshot {
 }
 
 impl SessionManager {
-    pub(super) fn connect(
-        bus: &mut impl SessionBusClient,
-    ) -> Result<Option<Self>, SessionBusError> {
+    fn connect(bus: &mut impl SessionBusClient) -> Result<Option<Self>, SessionBusError> {
         if !bus.name_has_owner(SERVICE)? {
             return Ok(None);
         }
         Ok(Some(Self {
             owner: get_name_owner(bus, SERVICE)?,
             refresh: Refresh::Idle,
+            change_pending: false,
         }))
     }
 
-    pub(super) fn idle(&self) -> bool {
+    fn idle(&self) -> bool {
         matches!(self.refresh, Refresh::Idle)
     }
 
-    pub(super) fn pending_call(&self) -> Option<PendingCall> {
+    fn pending_call(&self) -> Option<PendingCall> {
         match self.refresh {
             Refresh::Reading(call) | Refresh::Validating(call, _) => Some(call),
             _ => None,
         }
     }
 
-    pub(super) fn draining(&self) -> bool {
+    fn draining(&self) -> bool {
         matches!(self.refresh, Refresh::Draining(_))
     }
 
-    pub(super) fn take_snapshot(&mut self) -> Option<Snapshot> {
+    // A lookup in flight is not a transition. A change signal or a
+    // snapshot awaiting validation must settle before a concurrent idle read.
+    fn reconciling_change(&self) -> bool {
+        self.change_pending
+            || matches!(self.refresh, Refresh::Validating(..) | Refresh::Draining(_))
+    }
+
+    fn take_snapshot(&mut self, dirty: bool) -> Option<Snapshot> {
         if let Refresh::Draining(snapshot) = self.refresh {
             self.refresh = Refresh::Idle;
-            Some(snapshot)
+            self.change_pending = dirty;
+            (!dirty).then_some(snapshot)
         } else {
             None
         }
     }
 
-    pub(super) fn read(
+    fn read(
         &mut self,
         bus: &mut impl SessionBusClient,
         now: &impl Fn() -> Instant,
@@ -155,7 +273,7 @@ impl SessionManager {
         Ok(())
     }
 
-    pub(super) fn reply(
+    fn reply(
         &mut self,
         bus: &mut impl SessionBusClient,
         reply: BusReply,
@@ -193,8 +311,10 @@ impl SessionManager {
         Ok(())
     }
 
-    pub(super) fn needs_refresh(&self, signal: &BusSignal) -> Result<bool, SessionBusError> {
-        changed(signal, &self.owner)
+    fn needs_refresh(&mut self, signal: &BusSignal) -> Result<bool, SessionBusError> {
+        let refresh = changed(signal, &self.owner)?;
+        self.change_pending |= refresh;
+        Ok(refresh)
     }
 }
 
@@ -277,6 +397,7 @@ mod tests {
                 || Ok(bus.take().unwrap()),
                 |_| panic!("unexpected disconnect"),
                 || time.get(),
+                None,
                 |update| adapter.apply(update),
             );
         }

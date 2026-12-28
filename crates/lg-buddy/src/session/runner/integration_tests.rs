@@ -893,12 +893,7 @@ fn first_observation_is_delivered_without_registration_or_readiness() {
     );
 }
 
-fn cancel_while_publishing(
-    f: &mut Fixture,
-    now: u64,
-    interrupted: PullRequest,
-    late: AdapterUpdate,
-) {
+fn fill_queue_with_cancellation_first(f: &Fixture) {
     // The trailing wake leaves all 64 ordinary slots occupied when the runner
     // dequeues EligibilityChanged. It must cancel the query before freeing space.
     f.runner
@@ -911,6 +906,15 @@ fn cancel_while_publishing(
             .send(RunnerMessage::Diagnostic(format!("busy {i}")))
             .unwrap();
     }
+}
+
+fn cancel_while_publishing(
+    f: &mut Fixture,
+    now: u64,
+    interrupted: PullRequest,
+    late: AdapterUpdate,
+) {
+    fill_queue_with_cancellation_first(f);
     let mut provider = AdapterUpdate::new(SourceId::Gnome, f.at(now));
     provider.wake = Some(WakeEvent::WakeRequested);
     f.updates.send(provider).unwrap();
@@ -943,6 +947,137 @@ fn cancel_during_queue_wait_discards_late_activity() {
         f.runner.activity.evaluate(f.at(5)).latest_activity,
         Some(f.start)
     );
+}
+
+#[test]
+fn gnome_measurement_cancelled_under_saturation_cannot_resurface_on_release() {
+    use crate::session::activity::Activity;
+    use crate::sources::desktop::gnome::worker_tests::with_runner_queue;
+    let mut f = Fixture::with_sources(ScreenBackend::Gnome, &[SourceId::Gnome]);
+    let mut config = honoring_config();
+    config.screen_honor_idle_inhibitors = crate::config::ScreenHonorIdleInhibitorsPolicy::Disabled;
+    f.runner
+        .inhibition
+        .as_mut()
+        .unwrap()
+        .configure(&config, TIMEOUT);
+
+    with_runner_queue(f.start, f.updates.clone(), |session, handles| {
+        f.runner.activity = Activity::new([(SourceId::Gnome, handles)]);
+        f.flush(5);
+        assert!(f.runner.engine.activity_requests().query_pending);
+        fill_queue_with_cancellation_first(&f);
+        let observed = f.runner.sender.observe_space_wait();
+        session.reply_to_saturated_query();
+        let waiting = observed.recv_timeout(Duration::from_secs(5));
+        f.flush(5);
+        assert_eq!(f.runner.activity.evaluate(f.at(5)).latest_activity, None);
+        waiting.expect("GNOME pull must wait for an ordinary slot");
+        // A subsequent real IsInhibited result republishes the adapter's own
+        // reading, independently checking that the worker discarded the sample.
+        let release = session.release_inhibitor();
+        assert_eq!(
+            release.activity,
+            Some(ActivityObservation::Available {
+                state: ActivityState::Unknown,
+                mode: ObservationMode::Push
+            })
+        );
+        f.flush(5);
+        assert_eq!(f.runner.activity.evaluate(f.at(5)).latest_activity, None);
+        assert!(!f.runner.activity.evaluate(f.at(5)).needs_pull);
+        assert_eq!(
+            f.runner
+                .inhibition
+                .as_ref()
+                .unwrap()
+                .maintained()
+                .contributions[0]
+                .diagnostics
+                .last_release_at,
+            Some(f.at(5))
+        );
+    });
+}
+
+#[test]
+fn gnome_retries_a_full_queue_during_continuous_bus_traffic() {
+    use crate::sources::desktop::gnome::worker_tests::measure_during_bus_traffic;
+    let start = Instant::now();
+    let (sender, receiver) = native::RunnerSender::channel();
+    for i in 0..native::QUEUE_SIZE {
+        sender
+            .send(RunnerMessage::Diagnostic(format!("busy {i}")))
+            .unwrap();
+    }
+    let full = sender.observe_space_wait();
+    measure_during_bus_traffic(start, Arc::new(sender), || {
+        assert_eq!(full.try_recv(), Ok(()));
+        for _ in 0..native::QUEUE_SIZE {
+            assert!(matches!(
+                receiver.try_recv(),
+                Some(RunnerMessage::Diagnostic(_))
+            ));
+        }
+    });
+    let Some(RunnerMessage::Update(sample)) = receiver.try_recv() else {
+        panic!("missing measurement");
+    };
+    assert_eq!(sample.observed_at, start + Duration::from_secs(5));
+    assert_eq!(
+        sample.activity,
+        Some(ActivityObservation::Available {
+            state: ActivityState::LastActiveAt(start + Duration::from_secs(4)),
+            mode: ObservationMode::PushWithPull,
+        })
+    );
+    assert!(receiver.try_recv().is_none());
+}
+
+#[test]
+fn gnome_reconciles_inhibition_while_a_measurement_waits_for_space() {
+    use crate::session::activity::Activity;
+    use crate::sources::desktop::gnome::worker_tests::with_runner_queue;
+    let mut f = Fixture::with_sources(ScreenBackend::Gnome, &[SourceId::Gnome]);
+    with_runner_queue(f.start, f.updates.clone(), |session, handles| {
+        let pull = handles.pull.clone().unwrap();
+        f.runner.activity = Activity::new([(SourceId::Gnome, handles)]);
+        f.flush(0);
+        let (request, done) = PullRequest::new(Arc::default());
+        pull.query(request);
+        for i in 0..native::QUEUE_SIZE {
+            f.runner
+                .sender
+                .send(RunnerMessage::Diagnostic(format!("busy {i}")))
+                .unwrap();
+        }
+        let observed = f.runner.sender.observe_space_wait();
+        session.reply_to_saturated_query();
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Keep all slots full while SessionManager answers. The shared
+        // worker must process its answer without completing the idle query.
+        session.refresh_while_saturated();
+        assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
+        f.flush(6);
+        assert_eq!(
+            done.recv_timeout(Duration::from_secs(5)).unwrap(),
+            PullOutcome::Updated
+        );
+        f.flush(6);
+        // GetIdletime reported one second idle at t=5, before the refresh.
+        assert_eq!(
+            f.runner.activity.evaluate(f.at(6)).latest_activity,
+            Some(f.at(4))
+        );
+        let release = session.release_inhibitor();
+        assert_eq!(
+            release.activity,
+            Some(ActivityObservation::Available {
+                state: ActivityState::LastActiveAt(f.at(4)),
+                mode: ObservationMode::Push
+            })
+        );
+    });
 }
 
 #[test]
@@ -998,8 +1133,18 @@ fn cancel_during_queue_wait_discards_clear_before_inhibition_reconciliation() {
 
 #[test]
 fn shared_gnome_worker_rearms_across_inhibition_changes_with_all_slots_full() {
-    use crate::sources::desktop::gnome::worker_tests::through_lock_grace;
+    use crate::session::activity::{Activity, ActivityCapabilities};
+    use crate::sources::desktop::gnome::{worker_tests::through_lock_grace, GnomeSource};
     let mut f = Fixture::new(ScreenBackend::Gnome);
+    let source = GnomeSource::new(true, true);
+    f.runner.activity = Activity::new([(
+        SourceId::Gnome,
+        ActivityCapabilities {
+            push: source.push_activity(),
+            pull: source.pull_activity(),
+        },
+    )]);
+    f.runner.activity.set_idle_interval(TIMEOUT);
     let (started, blocked) = mpsc::channel();
     let (resume, wait) = mpsc::channel();
     f.dispatcher.executor.blocked = Some((started, wait));
@@ -1007,15 +1152,22 @@ fn shared_gnome_worker_rearms_across_inhibition_changes_with_all_slots_full() {
     let updates = f.updates.clone();
     let start = f.start;
     let (locked, queued) = mpsc::channel();
+    let (drained, finish) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(move || {
             let mut wakes = Vec::new();
-            through_lock_grace(start, |update| {
-                let initial = update.activity.is_some();
+            through_lock_grace(&source, start, |update| {
+                let initial = update.activity.is_some()
+                    && update.observed_at == start
+                    && update.inhibition.is_none();
                 if update.wake == Some(WakeEvent::IndependentInput) {
                     wakes.push(update.observed_at - start);
                 }
                 updates.send(update).unwrap();
+                if wakes.len() == 3 {
+                    resume.send(()).unwrap();
+                    finish.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
                 if initial {
                     sender
                         .send(RunnerMessage::SessionEvent {
@@ -1033,14 +1185,19 @@ fn shared_gnome_worker_rearms_across_inhibition_changes_with_all_slots_full() {
                     }
                 }
             });
-            let _ = resume.send(());
+
             assert_eq!(
                 wakes,
-                [Duration::from_millis(40), Duration::from_millis(1670)]
+                [
+                    Duration::from_millis(40),
+                    Duration::from_millis(1020),
+                    Duration::from_millis(2650)
+                ]
             );
         });
         queued.recv().unwrap();
-        f.flush(2);
+        f.flush(3);
+        drained.send(()).unwrap();
     });
     assert!(
         !f.dispatcher.executor.stalled,
@@ -1051,11 +1208,11 @@ fn shared_gnome_worker_rearms_across_inhibition_changes_with_all_slots_full() {
     assert!(gate.allowed);
     assert_eq!(
         gate.contributions[0].diagnostics.last_release_at,
-        Some(start + Duration::from_millis(50))
+        Some(start + Duration::from_millis(1030))
     );
     assert_eq!(
-        f.runner.engine.time_until_action(f.at(2)),
-        Some(Duration::from_millis(9670))
+        f.runner.engine.time_until_action(f.at(3)),
+        Some(Duration::from_millis(9650))
     );
 }
 
@@ -1067,7 +1224,8 @@ fn mutter_input_inside_lock_grace_while_is_inhibited_is_pending_does_not_restore
     let mut wake_times = Vec::new();
     input_during_refresh(start, |update| {
         let at = update.observed_at;
-        let initial = update.activity.is_some();
+        let initial =
+            update.activity.is_some() && update.observed_at == start && update.inhibition.is_none();
         if update.wake == Some(WakeEvent::IndependentInput) {
             wake_times.push(at - start);
         }
@@ -1151,14 +1309,31 @@ fn gnome_only_resumes_blanking_before_session_manager_answers_on_reconnect() {
     let mut lost = false;
     reconnect_with_pending_inhibition(f.start, |update| {
         let at = update.observed_at;
-        let recovered =
-            lost && matches!(update.activity, Some(ActivityObservation::Available { .. }));
+        let measured = lost
+            && matches!(
+                update.activity,
+                Some(ActivityObservation::Available {
+                    state: ActivityState::LastActiveAt(_),
+                    ..
+                })
+            );
         lost |= matches!(update.activity, Some(ActivityObservation::Unavailable(_)));
-        f.updates.send(update).unwrap();
+        if measured {
+            let request = f.probes[0]
+                .query
+                .lock()
+                .unwrap()
+                .take()
+                .expect("measurement requested after reconnect");
+            request.publish(f.updates.as_ref(), update).unwrap();
+            request.complete(PullOutcome::Updated);
+        } else {
+            f.updates.send(update).unwrap();
+        }
         f.runner
             .process_ready(&mut io::sink(), &mut f.dispatcher, || at)
             .unwrap();
-        if recovered {
+        if measured {
             assert!(f.runner.activity.evaluate(at).native_available);
             assert!(f.dispatcher.executor.off.is_empty());
             f.flush(10);
