@@ -831,6 +831,68 @@ fn monitor_discards_a_pre_suspend_inhibition_answer_after_resume() {
 }
 
 #[test]
+fn monitor_readiness_probe_removes_only_valid_watches_on_success_and_partial_setup() {
+    // Use the fixture's private daemon. Own the service names here so each
+    // method reply, including the zero ID, comes from the same unique sender.
+    let bus = MockSessionBusIdleMonitor::new("monitor-readiness");
+    let service = dbus::blocking::Connection::new_address(bus.address()).unwrap();
+    for name in [
+        "org.gnome.Shell",
+        "org.gnome.ScreenSaver",
+        "org.gnome.Mutter.IdleMonitor",
+    ] {
+        service.request_name(name, false, false, true).unwrap();
+    }
+    let next = |member: &str| loop {
+        let call = service
+            .channel()
+            .blocking_pop_message(Duration::from_secs(5))
+            .unwrap()
+            .expect("expected probe call");
+        if call.msg_type() == dbus::MessageType::MethodCall {
+            assert_eq!(call.member().unwrap().to_string(), member);
+            assert_eq!(
+                call.destination().unwrap().to_string(),
+                service.unique_name().to_string()
+            );
+            break call;
+        }
+    };
+    let reply = |message| {
+        service.channel().send(message).unwrap();
+        service.channel().flush();
+    };
+
+    for (input_id, expected, exit) in [(0u32, &[7u32][..], 3), (8, &[7, 8][..], 0)] {
+        let mut probe = std::process::Command::new(env!("CARGO_BIN_EXE_lg-buddy"))
+            .args(["gnome-readiness-probe", "--bus", bus.address()])
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let idle = next("AddIdleWatch");
+        assert_eq!(
+            idle.read1::<u64>().unwrap(),
+            lg_buddy::config::DEFAULT_IDLE_TIMEOUT * 1000
+        );
+        reply(idle.method_return().append1(7u32));
+        reply(next("AddUserActiveWatch").method_return().append1(input_id));
+        if input_id != 0 {
+            reply(next("GetActive").method_return().append1(false));
+            reply(next("GetIdletime").method_return().append1(42u64));
+        }
+        let mut removed = Vec::new();
+        for _ in expected {
+            let remove = next("RemoveWatch");
+            removed.push(remove.read1::<u32>().unwrap());
+            reply(remove.method_return());
+        }
+        removed.sort_unstable();
+        assert_eq!(removed, expected);
+        assert_eq!(probe.wait().unwrap().code(), Some(exit));
+    }
+}
+
+#[test]
 fn monitor_recovers_gnome_activity_after_the_service_disappears() {
     let _env = TestEnv::new();
     let bus = MockSessionBusIdleMonitor::new("entrypoint-gnome-recovery-bus");

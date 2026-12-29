@@ -661,6 +661,15 @@ fn spawn_mock_idle_monitor_service(
                 Ok((value,))
             });
 
+            builder.method(
+                "AddIdleWatch",
+                ("interval",),
+                ("id",),
+                |_, _, (interval,): (u64,)| {
+                    assert!(interval > 0);
+                    Ok((u32::MAX,))
+                },
+            );
             let watch_state = Arc::clone(&idle_monitor_state);
             builder.method("AddUserActiveWatch", (), ("id",), move |ctx, _, ()| {
                 let mut state = watch_state
