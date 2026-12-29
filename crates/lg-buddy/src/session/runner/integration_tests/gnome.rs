@@ -13,6 +13,7 @@ struct Runtime {
     bus: Driver,
     runner: NativeRunner,
     gamepad: UpdateSender,
+    gamepad_probe: Arc<Probe>,
     tv: SessionEventDispatcher<Screen>,
     start: Instant,
     clock: Arc<Mutex<Instant>>,
@@ -31,7 +32,8 @@ impl Runtime {
         config.screen_honor_idle_inhibitors =
             crate::config::ScreenHonorIdleInhibitorsPolicy::Disabled;
         let (ready, rx) = mpsc::channel();
-        let gamepad = FakeSource(SourceId::Gamepad, Arc::default(), ready);
+        let gamepad_probe = Arc::new(Probe::default());
+        let gamepad = FakeSource(SourceId::Gamepad, gamepad_probe.clone(), ready);
         let runner = NativeRunner::start(
             ScreenBackend::Gnome,
             Some(&config),
@@ -48,6 +50,7 @@ impl Runtime {
             bus,
             runner,
             gamepad,
+            gamepad_probe,
             tv,
             start,
             clock,
@@ -124,6 +127,7 @@ impl Runtime {
         self.flush(ms - 1);
         assert!(self.tv.executor.off.is_empty());
         self.flush(ms);
+        assert_eq!(self.tv.executor.off.len(), 1);
         self.flush(ms + 1);
         assert_eq!(
             self.tv.executor.off,
@@ -201,9 +205,16 @@ fn input_after_measurement_survives_either_delivery_order_with_release() {
     }
 }
 
+fn release_and_reset_replies() -> [[Event; 2]; 2] {
+    [
+        [ConfirmRelease, Measurement(Some(0))],
+        [Measurement(Some(0)), ConfirmRelease],
+    ]
+}
+
 #[test]
 fn release_during_rearm_discards_the_reset_counter_and_blanks_at_300_seconds() {
-    for zero_first in [false, true] {
+    for replies in release_and_reset_replies() {
         let mut r = Runtime::with_timeout(Some(true), Duration::from_secs(300));
         r.send(0, Input);
         r.reach_query(150_000);
@@ -217,12 +228,6 @@ fn release_during_rearm_discards_the_reset_counter_and_blanks_at_300_seconds() {
         assert!(r.bus.calls.reads.is_empty());
         r.send(150_000, Rearmed(2));
         assert_eq!(r.bus.calls.reads, [r.at(150_000)]);
-        let zero = Measurement(Some(0));
-        let replies = if zero_first {
-            [zero, ConfirmRelease]
-        } else {
-            [ConfirmRelease, zero]
-        };
         for event in replies {
             r.send(150_000, event);
             assert_eq!(
@@ -239,6 +244,33 @@ fn release_during_rearm_discards_the_reset_counter_and_blanks_at_300_seconds() {
         assert_eq!(r.reading(), ActivityState::LastActiveAt(r.start));
         assert_eq!(r.tv.executor.off.len(), 1);
         assert_eq!(r.bus.calls.reads.len(), 1);
+    }
+}
+
+#[test]
+fn release_during_measurement_preserves_the_300_second_deadline_without_idle() {
+    for replies in release_and_reset_replies() {
+        let mut r = Runtime::with_timeout(Some(true), Duration::from_secs(300));
+        // Gamepad input supplies a timestamp without marking Mutter continuously active.
+        r.gamepad.send(gamepad_input(r.start)).unwrap();
+        r.flush(0);
+        r.query(150_000);
+        r.send(150_000, BeginRelease);
+        assert_eq!(r.status(), Inhibited);
+        for event in replies {
+            r.send(150_000, event);
+        }
+        assert_eq!(r.status(), Clear);
+        let now = r.at(150_000);
+        assert_eq!(
+            r.runner.activity.evaluate(now).latest_activity,
+            Some(r.start)
+        );
+        assert_eq!(
+            r.runner.engine.time_until_action(now),
+            Some(Duration::from_secs(150))
+        );
+        r.blank_once(300_000);
     }
 }
 
@@ -305,10 +337,15 @@ fn lock_grace_uses_input_receipt_time_while_the_tv_blocks() {
             .unwrap();
         let start = r.start;
         let clock = r.clock.clone();
+        let probe = r.gamepad_probe.clone();
         let bus = &mut r.bus;
         thread::scope(|scope| {
             scope.spawn(move || {
                 blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(
+                    *probe.watch.lock().unwrap(),
+                    Some(start + Duration::from_secs(1))
+                );
                 bus.step(start + Duration::from_millis(500), Input);
                 assert_eq!(bus.calls.arms, [start]);
                 bus.step(start + Duration::from_millis(900), ProviderWake);
@@ -335,10 +372,12 @@ fn lock_grace_uses_input_receipt_time_while_the_tv_blocks() {
         );
         assert_eq!(r.tv.executor.on.len(), usize::from(qualifying_input));
         assert_eq!(r.runner.engine.timed_power_off_pending(), !qualifying_input);
+        let expected_watch = (!qualifying_input).then(|| r.at(1_000));
         assert_eq!(
             r.runner.engine.activity_requests().watch_input_from,
-            (!qualifying_input).then(|| r.at(1_000))
+            expected_watch
         );
+        assert_eq!(*r.gamepad_probe.watch.lock().unwrap(), expected_watch);
         if qualifying_input {
             assert_eq!(
                 r.tv.executor.on[0],
