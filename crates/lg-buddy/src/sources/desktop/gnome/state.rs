@@ -108,6 +108,14 @@ impl GnomeState {
             }
             Observation::SessionManager(reading) => {
                 if let ManagerReading::IsInhibited(inhibited) = reading {
+                    // Mutter restarts its idle counter on release. Keep the
+                    // input time when returning to push, including on recovery.
+                    if self.needs_pull && !inhibited {
+                        if let Some((input_at, Ok(state @ ActivityState::Active))) = &mut self.watch
+                        {
+                            *state = ActivityState::LastActiveAt(*input_at);
+                        }
+                    }
                     self.needs_pull = inhibited;
                 }
                 self.manager = Some((at, reading));

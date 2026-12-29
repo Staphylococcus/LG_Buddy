@@ -556,9 +556,11 @@ Notes:
   inhibition. A successful reading resets the failure count.
 - The worker reconciles observed inhibitor changes before accepting an idle
   reply. New input, cancellation or confirmed release supersedes the pending
-  measurement. On release the worker preserves the current reading, publishes
-  `Push` and `Clear` together and ensures an input watch is live. Mutter's
-  counter reset alone supplies no input event.
+  measurement. When a clear snapshot ends `PushWithPull`, including after
+  SessionManager recovery, GNOME converts `Active` to `LastActiveAt` using
+  the last observed input time. It keeps all other readings unchanged.
+  The worker publishes `Push` and `Clear` together and ensures an input watch
+  is live. Mutter's counter reset alone supplies no input event.
 - When the runner's ordinary queue fills, the worker keeps the idle reply
   and its receipt time while it processes other D-Bus events. Unrelated
   signals never extend the retry deadline. The worker drains queued events
