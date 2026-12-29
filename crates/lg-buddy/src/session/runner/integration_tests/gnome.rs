@@ -25,18 +25,22 @@ impl Runtime {
     }
 
     fn with_timeout(manager: Option<bool>, timeout: Duration) -> Self {
-        let start = Instant::now();
-        let clock = Arc::new(Mutex::new(start));
-        let (gnome, mut bus) = source(start, manager);
         let mut config = honoring_config();
         config.screen_honor_idle_inhibitors =
             crate::config::ScreenHonorIdleInhibitorsPolicy::Disabled;
+        Self::with_config(manager, timeout, &config)
+    }
+
+    fn with_config(manager: Option<bool>, timeout: Duration, config: &Config) -> Self {
+        let start = Instant::now();
+        let clock = Arc::new(Mutex::new(start));
+        let (gnome, mut bus) = source(start, manager);
         let (ready, rx) = mpsc::channel();
         let gamepad_probe = Arc::new(Probe::default());
         let gamepad = FakeSource(SourceId::Gamepad, gamepad_probe.clone(), ready);
         let runner = NativeRunner::start(
             ScreenBackend::Gnome,
-            Some(&config),
+            Some(config),
             InactivityEngine::new_with_power_off_after(timeout, POWER_OFF, start),
             vec![gnome, Box::new(gamepad)],
         );
@@ -162,16 +166,20 @@ fn burst_uses_one_input_watch_until_idle_and_blanks_once() {
 
 #[test]
 fn release_before_first_measurement_keeps_the_input_deadline() {
-    let mut r = Runtime::new(Some(true));
-    r.send(0, Input);
-    r.send(2_000, Manager(Some(false)));
+    let mut r = Runtime::with_timeout(Some(true), Duration::from_secs(2));
+    r.send(100, Input);
+    r.send(650, Manager(Some(false)));
     assert_eq!(r.status(), Clear);
-    assert!(!r.runner.activity.evaluate(r.at(2_000)).needs_pull);
+    assert!(!r.runner.activity.evaluate(r.at(650)).needs_pull);
     assert_eq!(r.bus.calls.refreshes, 2);
-    r.flush(9_999);
-    assert!(r.tv.executor.off.is_empty());
-    r.send(10_000, Idle);
-    assert_eq!(r.reading(), ActivityState::LastActiveAt(r.start));
+    assert_eq!(
+        r.runner.engine.time_until_action(r.at(650)),
+        Some(Duration::from_millis(1_450))
+    );
+    assert_eq!(r.reading(), ActivityState::LastActiveAt(r.at(100)));
+    r.blank_once(2_100);
+    // Mutter fires its idle watch one interval after release.
+    r.send(2_650, Idle);
     assert_eq!(r.tv.executor.off.len(), 1);
     assert!(r.bus.calls.reads.is_empty());
 }
@@ -194,12 +202,17 @@ fn input_after_measurement_survives_either_delivery_order_with_release() {
         r.bus.step(r.at(5_500), first);
         r.send(6_000, second);
         assert_eq!(r.status(), Clear);
-        assert_eq!(r.reading(), ActivityState::Active);
         r.flush(10_000);
-        r.flush(input_ms + 9_999);
-        assert!(r.tv.executor.off.is_empty());
-        r.send(input_ms + 10_000, Idle);
-        assert_eq!(r.reading(), ActivityState::LastActiveAt(r.at(input_ms)));
+        if input_first {
+            assert_eq!(r.reading(), ActivityState::LastActiveAt(r.at(input_ms)));
+            r.blank_once(input_ms + 10_000);
+        } else {
+            assert_eq!(r.reading(), ActivityState::Active);
+            r.flush(input_ms + 9_999);
+            assert!(r.tv.executor.off.is_empty());
+            r.send(input_ms + 10_000, Idle);
+            assert_eq!(r.reading(), ActivityState::LastActiveAt(r.at(input_ms)));
+        }
         assert_eq!(r.tv.executor.off.len(), 1);
         assert_eq!(r.bus.calls.reads, [r.at(5_000)]);
     }
@@ -228,21 +241,24 @@ fn release_during_rearm_discards_the_reset_counter_and_blanks_at_300_seconds() {
         assert!(r.bus.calls.reads.is_empty());
         r.send(150_000, Rearmed(2));
         assert_eq!(r.bus.calls.reads, [r.at(150_000)]);
+        let mut cleared = false;
         for event in replies {
+            cleared |= matches!(event, ConfirmRelease);
             r.send(150_000, event);
-            assert_eq!(
-                r.reading(),
-                ActivityState::Active,
-                "counter reset replaced input"
-            );
+            if cleared {
+                assert_eq!(r.status(), Clear);
+                assert_eq!(
+                    r.runner.engine.time_until_action(r.at(150_000)),
+                    Some(Duration::from_secs(150))
+                );
+                assert_eq!(r.reading(), ActivityState::LastActiveAt(r.start));
+            } else {
+                assert_eq!(r.status(), Inhibited);
+                assert_eq!(r.reading(), ActivityState::Active);
+            }
         }
-        assert_eq!(r.status(), Clear);
         assert!(!r.runner.engine.activity_requests().query_pending);
-        r.flush(299_999);
-        assert!(r.tv.executor.off.is_empty());
-        r.send(300_000, Idle);
-        assert_eq!(r.reading(), ActivityState::LastActiveAt(r.start));
-        assert_eq!(r.tv.executor.off.len(), 1);
+        r.blank_once(300_000);
         assert_eq!(r.bus.calls.reads.len(), 1);
     }
 }
@@ -272,6 +288,27 @@ fn release_during_measurement_preserves_the_300_second_deadline_without_idle() {
         );
         r.blank_once(300_000);
     }
+}
+
+#[test]
+fn clear_recovery_before_first_measurement_keeps_input_after_manager_loss() {
+    let mut r = Runtime::with_config(Some(true), Duration::from_secs(2), &honoring_config());
+    assert_eq!(r.status(), Inhibited);
+    r.send(100, Manager(None));
+    assert!(matches!(r.status(), Unavailable(_)));
+    r.send(270, Input);
+    assert!(r.runner.activity.evaluate(r.at(270)).needs_pull);
+    r.send(725, Manager(Some(false)));
+    assert_eq!(r.status(), Clear);
+    assert_eq!(r.bus.calls.refreshes, 2);
+    assert!(!r.runner.activity.evaluate(r.at(725)).needs_pull);
+    assert_eq!(
+        r.runner.engine.time_until_action(r.at(725)),
+        Some(Duration::from_millis(1_545))
+    );
+    assert_eq!(r.reading(), ActivityState::LastActiveAt(r.at(270)));
+    r.blank_once(2_270);
+    assert!(r.bus.calls.reads.is_empty());
 }
 
 #[test]
