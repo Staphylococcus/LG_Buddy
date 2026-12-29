@@ -95,6 +95,8 @@ impl SourceAdapter for FakeSource {
 
 #[derive(Default)]
 struct Screen {
+    clock: Option<Arc<Mutex<Instant>>>,
+    power_off: Vec<RuntimeEvent>,
     off: Vec<RuntimeEvent>,
     on: Vec<RuntimeEvent>,
     restore: Option<Box<dyn Fn(RuntimeEvent)>>,
@@ -103,6 +105,12 @@ struct Screen {
     stalled: bool,
 }
 impl SessionActionExecutor for Screen {
+    fn blank_completed_at(&self) -> Instant {
+        self.clock
+            .as_ref()
+            .map_or_else(Instant::now, |clock| *clock.lock().unwrap())
+    }
+
     fn screen_off(&mut self, event: RuntimeEvent) -> Result<ScreenOffResult, RunError> {
         self.off.push(event);
         if let Some((started, resume)) = self.blocked.take() {
@@ -126,8 +134,10 @@ impl SessionActionExecutor for Screen {
         }
         Ok(String::new())
     }
-    fn timed_power_off(&mut self, _: RuntimeEvent) -> Result<String, RunError> {
-        unreachable!()
+    fn timed_power_off(&mut self, event: RuntimeEvent) -> Result<String, RunError> {
+        assert!(self.clock.is_some(), "unexpected timed power-off");
+        self.power_off.push(event);
+        Ok(String::new())
     }
     fn before_sleep(&mut self, _: RuntimeEvent) -> Result<String, RunError> {
         unreachable!()
@@ -1343,3 +1353,5 @@ fn gnome_only_resumes_blanking_before_session_manager_answers_on_reconnect() {
     assert_eq!(f.dispatcher.executor.off.len(), 1);
     assert!(!f.runner.inhibition.as_ref().unwrap().maintained().allowed);
 }
+
+mod gnome;
