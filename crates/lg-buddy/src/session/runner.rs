@@ -75,6 +75,11 @@ pub struct ScreenOffResult {
 }
 
 pub trait SessionActionExecutor {
+    #[cfg(test)]
+    fn blank_completed_at(&self) -> Instant {
+        Instant::now()
+    }
+
     fn screen_off(&mut self, event: RuntimeEvent) -> Result<ScreenOffResult, RunError>;
     fn timed_power_off(&mut self, event: RuntimeEvent) -> Result<String, RunError>;
     fn screen_on(&mut self, event: RuntimeEvent) -> Result<String, RunError>;
@@ -1560,7 +1565,11 @@ fn handle_blank_request<W: Write, E: SessionActionExecutor>(
     }
 
     let blank_succeeded = dispatcher.dispatch_screen_off(writer, source, event)?;
-    inactivity.complete_blank(blank_succeeded, Instant::now());
+    #[cfg(test)]
+    let completed_at = dispatcher.executor.blank_completed_at();
+    #[cfg(not(test))]
+    let completed_at = Instant::now();
+    inactivity.complete_blank(blank_succeeded, completed_at);
     if blank_succeeded {
         writeln!(
             writer,

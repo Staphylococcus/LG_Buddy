@@ -2456,3 +2456,5 @@ fn idle_during_initial_input_registration_keeps_its_receipt_time() {
         s.refresh();
     });
 }
+
+pub(crate) mod runtime;
